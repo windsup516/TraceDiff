@@ -10,15 +10,15 @@ export default defineConfig({
   reporter: 'list',
   use: {
     baseURL,
-    viewport: {width:1440,height:960},
+    viewport: { width: 1440, height: 960 },
     reducedMotion: 'reduce',
     launchOptions: { executablePath: process.env.TRACEDIFF_CHROME || undefined },
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: 'cd .. && python3 -m tracediff demo --no-open --port '+port,
-    url:baseURL+'/api/health',
-    reuseExistingServer:false,
-    timeout:15_000,
+    command: 'cd .. && python3 -m tracediff demo --no-open --port ' + port,
+    url: baseURL + '/api/health',
+    reuseExistingServer: false,
+    timeout: 15_000,
   },
 })

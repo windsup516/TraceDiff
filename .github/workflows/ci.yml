@@ -1,0 +1,63 @@
+name: TraceDiff
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10','3.11','3.12','3.13','3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pytest pytest-cov
+      - run: python -m pytest -q --cov=tracediff --cov-fail-under=85
+      - name: Exercise a broken and a corrected checkout
+        run: |
+          python -m examples.checkout --with-fix
+          status=0
+          python -m tracediff suite baseline candidate --dir .tracediff/checkout || status=$?
+          test "$status" -eq 1
+          python -m tracediff suite baseline fixed --dir .tracediff/checkout
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
+  distribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build ruff==0.17.8
+      - run: ruff check tracediff tests examples scripts
+      - run: ruff format --check tracediff tests examples scripts
+      - run: python -m build
+      - run: python scripts/portable.py
+      - name: Smoke test wheel from outside the checkout
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          tracediff diff demo-v1 demo-v2 --demo
