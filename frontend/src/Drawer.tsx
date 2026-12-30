@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { ArrowRight, ChevronRight, EyeOff, ListTree, TriangleAlert } from 'lucide-react'
 import { diffWordsWithSpace } from 'diff'
 import { Badge, CopyButton, Delta, displayName, Modal, num, reason, useT } from './core'
+import { captureGaps, frameOnly, missingReturn } from './evidence'
 import { ProfilePanel } from './Profile'
 import type { Field, Item, Json, Op, Report, Side, Tab } from './types'
 
@@ -127,22 +128,41 @@ function CodeDiff({
   const ignored = item.io_diff.ignored.filter(
     (p) => p === '/' + field || p.startsWith('/' + field + '/'),
   )
-  const notComparable = field === 'output' && !!(item.base?.error || item.target?.error)
+  const present = [item.base, item.target].filter((n) => n !== null)
+  const incomplete = field === 'input' ? item.io_diff.input_incomplete : item.io_diff.output_incomplete
+  const gaps = new Set(present.flatMap((n) => captureGaps(n, field, multi, item.io_diff.sample_prefix)))
+  const count = t(ops.length + ' 处已确认变化', ops.length + ' confirmed edits')
+  function summary() {
+    if (!both) return t('仅单侧有记录', 'One run only')
+    if (item.alignment?.method === 'position')
+      return t('仅按顺序展示，未判定 I/O 差异', 'Positional preview only; I/O not scored')
+    if (present.some(frameOnly))
+      return t(
+        '模块和类体只记录执行过程，不计入业务 I/O。',
+        'Module and class frames do not provide business I/O.',
+      )
+    if (present.some((n) => n.capture_warnings?.includes('METADATA_ONLY')))
+      return t('仅元数据，无有效 I/O 对比', 'Metadata only; I/O not scored')
+    if (field === 'output' && present.some((n) => n.error))
+      return t('执行失败，跳过输出判定', 'Failed call: output not scored')
+    if (field === 'output' && present.some(missingReturn))
+      return t('未获得完整返回值，跳过输出判定', 'Return value unavailable; output not scored')
+    if (incomplete)
+      return (
+        (ops.length ? count + ' · ' : '') +
+        (field === 'input'
+          ? t('输入采集不完整，不能确认输入一致', 'Incomplete input; equality unverified')
+          : t('输出采集不完整，不能确认输出一致', 'Incomplete output; equality unverified'))
+      )
+    return ops.length
+      ? t(ops.length + ' 处变化', ops.length + ' edits')
+      : t('没有计入差异的字段', 'No scored changes')
+  }
   const visible = (only ? lines.filter((row) => row.changed) : lines).slice(0, 3000)
   return (
     <>
       <div className="diff-top">
-        <span>
-          {!both
-            ? t('仅单侧有记录', 'One run only')
-            : !item.io_diff.comparable
-              ? t('仅元数据，无有效 IO 对比', 'Metadata only; I/O not scored')
-              : notComparable
-                ? t('执行失败，跳过输出判定', 'Failed call: output not scored')
-                : ops.length
-                  ? t(ops.length + ' 处变化', ops.length + ' edits')
-                  : t('没有计入差异的字段', 'No scored changes')}
-        </span>
+        <span>{summary()}</span>
         {!!ops.length && (
           <label className="inline-flex items-center gap-2">
             <input type="checkbox" checked={only} onChange={(e) => setOnly(e.target.checked)} />
@@ -150,43 +170,67 @@ function CodeDiff({
           </label>
         )}
       </div>
-      <div className="diff-code">
-        <div className="pair-head">
-          {sides.map((side) => (
-            <div key={side}>
-              <strong>{side === 'base' ? t('基准', 'Base') : t('目标', 'Target')}</strong>
-              {item[side] && <CopyButton value={pretty(side === 'base' ? left : right)} />}
-            </div>
-          ))}
-        </div>
-        <div className="code-body">
-          {visible.map((row, i) => {
-            const [a, b] = inline(row.left, row.right, row.changed)
-            return (
-              <div
-                className={'code-line ' + (row.changed ? 'edits' : '')}
-                key={i}
-                title={row.path || '/'}
-              >
-                <div className={row.numL === null ? 'absent' : 'left'}>
-                  <i>
-                    {row.numL}
-                    {row.changed && row.numL !== null ? ' −' : ''}
-                  </i>
-                  <code>{a}</code>
-                </div>
-                <div className={row.numR === null ? 'absent' : 'right'}>
-                  <i>
-                    {row.numR}
-                    {row.changed && row.numR !== null ? ' +' : ''}
-                  </i>
-                  <code>{b}</code>
-                </div>
+      {incomplete && gaps.size > 0 && (
+        <p className="warning-text gap-note">
+          {t('以下路径采集不完整，未参与判定：', 'Not scored due to capture gaps: ')}
+          <code>
+            {Array.from(gaps)
+              .slice(0, 6)
+              .map((p) => '/' + field + p)
+              .join(', ')}
+          </code>
+          {gaps.size > 6 && ' +' + (gaps.size - 6)}
+        </p>
+      )}
+      {item.io_diff.sample_prefix && (
+        <p className="warning-text">
+          {t(
+            '仅对比前 ' + item.io_diff.sample_prefix + ' 次调用范围内的样本，后续值未参与判定。',
+            'Only the first ' +
+              item.io_diff.sample_prefix +
+              ' calls are in scope. Later values were not scored.',
+          )}
+        </p>
+      )}
+      {!(both && present.every(frameOnly)) && (
+        <div className="diff-code">
+          <div className="pair-head">
+            {sides.map((side) => (
+              <div key={side}>
+                <strong>{side === 'base' ? t('基准', 'Base') : t('目标', 'Target')}</strong>
+                {item[side] && <CopyButton value={pretty(side === 'base' ? left : right)} />}
               </div>
-            )
-          })}
+            ))}
+          </div>
+          <div className="code-body">
+            {visible.map((row, i) => {
+              const [a, b] = inline(row.left, row.right, row.changed)
+              return (
+                <div
+                  className={'code-line ' + (row.changed ? 'edits' : gaps.has(row.path) ? 'gap' : '')}
+                  key={i}
+                  title={row.path || '/'}
+                >
+                  <div className={row.numL === null ? 'absent' : 'left'}>
+                    <i>
+                      {row.numL}
+                      {row.changed && row.numL !== null ? ' −' : ''}
+                    </i>
+                    <code>{a}</code>
+                  </div>
+                  <div className={row.numR === null ? 'absent' : 'right'}>
+                    <i>
+                      {row.numR}
+                      {row.changed && row.numR !== null ? ' +' : ''}
+                    </i>
+                    <code>{b}</code>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         </div>
-      </div>
+      )}
       {hidden && (
         <p>
           {t(
@@ -319,9 +363,33 @@ export function Details({
               ))}
             </p>
           ))}
+        {item.alignment && (
+          <p className="subtle">
+            {t('同名调用对齐依据：', 'Repeated calls matched by: ')}
+            {
+              {
+                input: t('唯一输入', 'unique input'),
+                parent: t('已对齐的直接上游', 'resolved parent'),
+                parent_input: t('同一上游下的唯一输入', 'unique input within parent'),
+                position: t('顺序占位，未确认', 'position only, unverified'),
+              }[item.alignment.method]
+            }
+          </p>
+        )}
         {captured.length > 0 && (
           <div className="warning-text">
             {t('有限采集', 'Limited capture')}: {captured.map((x) => reason(x, t)).join(' · ')}
+            {captured.includes('SAMPLED_IO') && (
+              <span>
+                {' · '}
+                {t('已记录 / 总调用：', 'Recorded / calls: ')}
+                {sides
+                  .map((k) =>
+                    item[k]?.profile ? item[k]!.profile!.io_count + '/' + item[k]!.profile!.calls : '—',
+                  )
+                  .join(' → ')}
+              </span>
+            )}
           </div>
         )}
       </div>

@@ -36,11 +36,15 @@ def diagnose(nodes):
             related = sorted(outputs.intersection(node["topology"]["parents_after"]))
             if related:
                 result["upstream_drift"].append({"node_id": key, "parents": related})
-        elif not any(p == "/input" or p.startswith("/input/") for p in io["ignored"]) and all(
-            not row.get("capture_warnings")
-            and row["input"] is not None
-            and not _masked(row["input"])
-            for row in (node["base"], node["target"])
+        elif (
+            io["comparable"]
+            and not any(p == "/input" or p.startswith("/input/") for p in io["ignored"])
+            and all(
+                not row.get("capture_warnings")
+                and row["input"] is not None
+                and not _masked(row["input"])
+                for row in (node["base"], node["target"])
+            )
         ):
             result["same_input_drift"].append(key)
     return result

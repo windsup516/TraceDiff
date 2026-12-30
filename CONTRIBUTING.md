@@ -40,7 +40,7 @@ Tests start a separate loopback dashboard. Set `TRACEDIFF_E2E_PORT` if needed or
 # From the repository root
 python3 -m build
 python3 scripts/portable.py
-python3 dist/TraceDiff-0.2.0.pyz demo --no-open
+python3 dist/TraceDiff-0.3.0.pyz demo --no-open
 ```
 
 `npm run standalone` writes `dist/TraceDiff.html` (from the repository root). Run this before browser tests. The downloaded HTML has a separate in-browser comparator; keep public report structures and thresholds in sync with Python and test both code paths. CI deploys only the resulting HTML, never a trace folder. The Pages step is limited to the upstream repository's main branch.

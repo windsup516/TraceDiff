@@ -173,6 +173,7 @@ svg {
 .tone-added {
   --tone: var(--blue);
 }
+.tone-unresolved,
 .tone-removed {
   --tone: var(--gray);
 }
@@ -609,6 +610,29 @@ nav button:hover:not(:disabled),
   justify-content: center;
   position: relative;
 }
+@media (min-width: 761px) {
+  .summary.with-unresolved {
+    grid-template-columns: minmax(26%, 1.9fr) repeat(6, minmax(0, 1fr));
+  }
+  .summary.with-unresolved .count-cell {
+    padding: 0 8px;
+  }
+}
+@media (max-width: 950px) {
+  .summary.with-unresolved .count-cell .metric-label {
+    font-size: 11px;
+    gap: 4px;
+  }
+}
+@media (max-width: 520px) {
+  .summary.with-unresolved .count-cell {
+    flex: 0 0 33.333%;
+    margin-bottom: 6px;
+  }
+  .summary.with-unresolved .count-cell:nth-child(5) {
+    border-left: 0;
+  }
+}
 .count-cell {
   border-left: 1px solid var(--line);
 }
@@ -940,6 +964,9 @@ nav button:hover:not(:disabled),
 .graph-legend .new-line {
   border-color: var(--blue);
 }
+.graph-legend .uncertain-line {
+  border-top: 2px dotted var(--faint);
+}
 .graph-legend .old-line {
   border-top: 2px dashed var(--gray);
 }
@@ -1225,6 +1252,19 @@ button.water-row:hover {
   color: var(--amber);
   border-color: color-mix(in srgb, var(--amber) 30%, transparent);
   background: color-mix(in srgb, var(--amber) 6%, transparent);
+}
+.notice.warning > svg {
+  flex-shrink: 0;
+}
+.notice.warning > span {
+  min-width: 0;
+}
+.capture-pair {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
 }
 details.notice {
   display: block;
@@ -1530,6 +1570,21 @@ dialog[open] {
   overflow-wrap: anywhere;
   word-break: break-word;
   color: var(--secondary);
+}
+.binding-note strong {
+  display: block;
+  overflow-wrap: anywhere;
+  color: var(--brand);
+}
+.gap-note {
+  overflow-wrap: anywhere;
+}
+.code-line.gap {
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+}
+.diff-top {
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .code-line.edits .left {
   --tone: var(--red);
@@ -1871,7 +1926,9 @@ dialog[open] {
     height: 550px;
   }
   .graph-legend {
-    gap: 10px;
+    max-width: calc(100% - 24px);
+    flex-wrap: wrap;
+    gap: 4px 10px;
     font-size: 10px;
     left: 12px;
     bottom: 12px;
@@ -2144,6 +2201,41 @@ dialog[open] {
 }
 .wall-value > * {
   flex-shrink: 0;
+}
+@media (min-width: 761px) and (max-width: 970px) {
+  .summary:not(.with-unresolved) {
+    grid-template-columns: minmax(0, 38%) repeat(5, minmax(0, 1fr));
+  }
+  .summary .count-cell,
+  .summary.with-unresolved .count-cell {
+    align-items: center;
+    padding: 0 2px;
+  }
+  .summary .count-cell .metric-label {
+    font-size: 11px;
+    gap: 4px;
+  }
+}
+@media (max-width: 365px) {
+  .summary .wall-time {
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 9px;
+  }
+  .summary:not(.with-unresolved) .count-cell .metric-label i {
+    display: none;
+  }
+  .summary:not(.with-unresolved) .count-cell {
+    padding: 0 2px;
+  }
+  .summary .wall-value {
+    font-size: 17px;
+  }
+}
+@media (min-width: 761px) {
+  .topology.branched:not(.topo-full):has(.uncertain-line) .graph-wrap {
+    min-height: clamp(460px, 53vh, 610px);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   *,

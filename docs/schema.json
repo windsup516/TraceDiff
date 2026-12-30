@@ -142,6 +142,19 @@
           "items": {
             "$ref": "#/$defs/symbol"
           }
+        },
+        "capture_gaps": {
+          "description": "Known omissions for each retained field; an empty object distinguishes non-I/O warnings.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/gapPaths"
+            },
+            "output": {
+              "$ref": "#/$defs/gapPaths"
+            }
+          }
         }
       },
       "if": {
@@ -190,6 +203,9 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 5000
+        },
+        "measurement": {
+          "$ref": "#/$defs/measurement"
         }
       }
     },
@@ -246,7 +262,7 @@
         "io_count": {
           "type": "integer",
           "minimum": 0,
-          "description": "Number of I/O samples retained, at most calls. Current runner caps this at eight."
+          "description": "Number of retained I/O samples; at most calls. The automatic profiler keeps the first 8 by default (1–128 with --io-limit)."
         },
         "callers": {
           "type": "object",
@@ -309,6 +325,40 @@
               }
             ]
           }
+        },
+        "hit_lines": {
+          "description": "Sorted unique 1-based lines observed with --hits. Empty means none, not unknown. No timings or counts.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "scope": {
+          "enum": [
+            "module",
+            "class",
+            "function"
+          ]
+        },
+        "unobservable_lines": {
+          "description": "Indexed lines with no independent bytecode location or observed event in this frame. Not missed lines.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "dependentSchemas": {
+        "hit_lines": {
+          "properties": {
+            "line_metrics": {
+              "maxItems": 0
+            }
+          }
         }
       }
     },
@@ -365,7 +415,166 @@
               }
             ]
           }
+        },
+        "scope": {
+          "enum": [
+            "module",
+            "class",
+            "function"
+          ]
+        },
+        "bindings": {
+          "description": "Declaration activity in this enclosing scope: [line, phase, qualified name].",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "enum": [
+                  "definition",
+                  "decorator"
+                ]
+              },
+              {
+                "$ref": "#/$defs/id"
+              }
+            ]
+          }
         }
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional capture mode and complete runtime tuple. No hostname, executable path or environment variables.",
+      "required": [
+        "collector",
+        "lines",
+        "io"
+      ],
+      "properties": {
+        "collector": {
+          "enum": [
+            "settrace",
+            "settrace+monitoring",
+            "sdk"
+          ]
+        },
+        "lines": {
+          "type": "boolean",
+          "description": "True only for full per-line timing (--lines)."
+        },
+        "io": {
+          "type": "boolean"
+        },
+        "implementation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "python": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "platform": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+        },
+        "io_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "description": "Automatic Python profiling only: opt-in first N I/O pairs per function. Defaults to 8 with --io."
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1000000,
+          "description": "SDK full-capture snapshot budget. Optional for older records."
+        }
+      },
+      "dependentRequired": {
+        "implementation": [
+          "python",
+          "platform",
+          "machine"
+        ],
+        "python": [
+          "implementation",
+          "platform",
+          "machine"
+        ],
+        "platform": [
+          "implementation",
+          "python",
+          "machine"
+        ],
+        "machine": [
+          "implementation",
+          "python",
+          "platform"
+        ]
+      },
+      "if": {
+        "properties": {
+          "lines": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "collector": {
+            "const": "settrace"
+          }
+        }
+      },
+      "dependentSchemas": {
+        "io_limit": {
+          "properties": {
+            "io": {
+              "const": true
+            },
+            "collector": {
+              "enum": [
+                "settrace",
+                "settrace+monitoring"
+              ]
+            }
+          }
+        },
+        "max_chars": {
+          "properties": {
+            "io": {
+              "const": true
+            },
+            "collector": {
+              "const": "sdk"
+            }
+          }
+        }
+      }
+    },
+    "gapPaths": {
+      "description": "Literal JSON Pointers relative to input or output, not glob patterns. Empty string denotes the entire field. Runtime validation checks existence.",
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "maxItems": 16384,
+      "items": {
+        "type": "string",
+        "maxLength": 1024,
+        "pattern": "^(?:/(?:[^~]|~[01])*)?$"
       }
     }
   }

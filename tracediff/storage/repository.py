@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..engine import TraceError
+from ..engine.measurement import measurement
 from ..engine.validation import validate_meta
 from .reader import MAX_BYTES, load_run, parse_record
 from .writer import trace_dir
@@ -127,7 +128,11 @@ class Catalog:
             run = self.get(rid)
             compact = [
                 {
-                    **{k: v for k, v in n.items() if k not in ("source_index", "profile")},
+                    **{
+                        k: v
+                        for k, v in n.items()
+                        if k not in ("source_index", "profile", "capture_gaps")
+                    },
                     "input": None,
                     "output": None,
                     "tags": {},
@@ -137,5 +142,9 @@ class Catalog:
                 }
                 for n in run["nodes"]
             ]
-            runs.append({"meta": run["meta"], "nodes": compact})
+            meta = run["meta"]
+            # Save mode evidence from older profiles before discarding them.
+            if "measurement" not in meta and (mode := measurement(run)):
+                meta = {**meta, "measurement": mode}
+            runs.append({"meta": meta, "nodes": compact})
         return runs

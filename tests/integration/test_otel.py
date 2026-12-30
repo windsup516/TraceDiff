@@ -196,3 +196,373 @@ def test_documented_otlp_exports_are_language_neutral(capsys):
     solve = next(n for n in full["nodes"] if n["node_id"] == "route")
     assert solve["latency"]["delta_ms"] == 12
     assert solve["io_diff"]["output_ops"][0]["path"] == "/distance_m"
+
+
+def lookup(i, value, answer, *, parent=None, key=None, start=None, ms=5, error=False):
+    attrs = {"tracediff.input": json.dumps(value), "tracediff.output": json.dumps(answer)}
+    if key:
+        attrs["tracediff.node_id"] = key
+    start = i * 10_000_000 if start is None else start
+    return span(
+        i, "lookup", start, start + ms * 1_000_000, parent=parent, error=error, attributes=attrs
+    )
+
+
+def otel_pair(tmp_path, left, right, *, io=True):
+    from tracediff.otel import read_otel
+
+    return tuple(
+        read_otel(write(tmp_path / (label + ".json"), export(*spans)), label, "orders", with_io=io)
+        for label, spans in (("before", left), ("after", right))
+    )
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_reordered_duplicates_detect_only_real_drift(tmp_path, drift):
+    from copy import deepcopy
+
+    a, b = otel_pair(
+        tmp_path,
+        [
+            lookup(1, {"order": "order-A-72", "items": [1, 2]}, 100),
+            lookup(2, {"order": "order-B-32"}, 200, ms=10),
+        ],
+        [
+            lookup(5, {"order": "order-B-32"}, 206 if drift else 200, ms=10),
+            lookup(6, {"items": [1.0, 2], "order": "order-A-72"}, 100),
+        ],
+    )
+    prior = deepcopy((a, b))
+    d = compare(a, b)
+    assert d["summary"]["changed"] == d["summary"]["output_drifts"] == int(drift)
+    assert d["summary"]["input_drifts"] == d["summary"]["latency_regressions"] == 0
+    assert "AMBIGUOUS_ALIGNMENT" not in d["warnings"]
+    for item in d["nodes"]:
+        assert item["alignment"]["method"] == "input"
+        assert item["base"]["input"] == item["target"]["input"]
+        assert "order-" not in json.dumps([item["node_id"], item["alignment"]])
+        assert "POSITIONAL_ID" not in item["target"].get("capture_warnings", [])
+    if drift:
+        changed = next(n for n in d["nodes"] if n["io_diff"]["output_changed"])
+        assert changed["target"]["input"] == {"order": "order-B-32"}
+        assert changed["io_diff"]["output_ops"] == [
+            {"op": "replace", "path": "", "before": 200, "after": 206}
+        ]
+        assert d["diagnostics"]["same_input_drift"] == [changed["node_id"]]
+    assert (a, b) == prior
+    assert compare(b, a)["summary"]["changed"] == int(drift)
+
+
+def test_insertion_and_parent_remapping_preserve_unrelated_pairs(tmp_path):
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, "A", 1), span(2, "detail", 1, 2, parent=1), lookup(3, "B", 2)],
+        [
+            lookup(4, "C", 3),
+            lookup(5, "B", 2),
+            lookup(6, "A", 1),
+            span(7, "detail", 3, 4, parent=6),
+        ],
+    )
+    d = compare(a, b)
+    assert d["summary"]["added"] == 1 and d["summary"]["changed"] == 0
+    assert d["summary"]["edges_added"] == d["summary"]["edges_removed"] == 0
+    assert next(n for n in d["nodes"] if n["status"] == "added")["target"]["input"] == "C"
+    assert len({n["node_id"] for n in d["nodes"]}) == 4
+    assert compare(b, a)["summary"]["removed"] == 1
+
+
+def test_single_to_multiple_preserves_the_existing_input(tmp_path):
+    d = compare(*otel_pair(tmp_path, [lookup(1, "B", 2)], [lookup(2, "A", 1), lookup(3, "B", 2)]))
+    assert d["summary"]["added"] == 1 and d["summary"]["changed"] == 0
+    assert next(n for n in d["nodes"] if n["status"] == "unchanged")["target"]["input"] == "B"
+
+
+def test_repeated_children_use_resolved_parent_without_private_attributes(tmp_path):
+    a, b = otel_pair(
+        tmp_path,
+        [
+            span(10, "cart", 0, 90),
+            span(20, "profile", 0, 90),
+            lookup(1, "A", 1, parent=10),
+            lookup(2, "B", 2, parent=20, ms=45),
+        ],
+        [
+            span(30, "cart", 0, 90),
+            span(40, "profile", 0, 90),
+            lookup(3, "B", 2, parent=40, ms=45),
+            lookup(4, "A", 1, parent=30),
+        ],
+        io=False,
+    )
+    d = compare(a, b)
+    assert d["summary"]["changed"] == d["summary"]["edges_added"] == 0
+    assert {n["alignment"]["method"] for n in d["nodes"] if n["name"] == "lookup"} == {"parent"}
+    assert all(n["target"]["input"] is None for n in d["nodes"])
+
+
+def test_repeated_parent_and_child_cohorts_are_matched_recursively(tmp_path):
+    def tree(reverse):
+        nodes = []
+        for k, batch in enumerate(["beta", "alpha"] if reverse else ["alpha", "beta"]):
+            base = 10 * k + 1
+            nodes.append(
+                span(
+                    base,
+                    "batch",
+                    k,
+                    100,
+                    attributes={"tracediff.input": batch, "tracediff.output": "true"},
+                )
+            )
+            for j, item in enumerate(["Y", "X"] if reverse else ["X", "Y"]):
+                nodes.append(lookup(base + j + 1, item, batch + item, parent=base, start=30))
+        return nodes
+
+    d = compare(*otel_pair(tmp_path, tree(False), tree(True)))
+    assert d["summary"]["changed"] == d["summary"]["edges_removed"] == 0
+    assert {n["alignment"]["method"] for n in d["nodes"] if n["name"] == "lookup"} == {
+        "parent_input"
+    }
+
+
+def test_parent_movement_not_hidden_by_input_matched_spans(tmp_path):
+    roots = [span(10, "root", 0, 10), span(20, "other", 0, 10)]
+    a, b = otel_pair(
+        tmp_path,
+        [*roots, lookup(1, "A", 10, parent=10), lookup(2, "B", 20, parent=10)],
+        [*roots, lookup(3, "B", 20, parent=10), lookup(4, "A", 10, parent=20)],
+    )
+    d = compare(a, b)
+    assert [n["reasons"] for n in d["nodes"] if n["reasons"]] == [["parents_changed"]]
+
+
+def test_explicit_id_beats_inferred_matches_even_if_outputs_swap(tmp_path):
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, "A", 1, key="first"), lookup(2, "B", 2, key="second")],
+        [lookup(3, "B", 2, key="first"), lookup(4, "A", 1, key="second")],
+    )
+    d = compare(a, b)
+    assert d["summary"]["input_drifts"] == d["summary"]["output_drifts"] == 2
+    assert [n["node_id"] for n in d["nodes"]] == ["first", "second"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("retry", "retry"),
+        (None, None),
+        ({"password": "hidden1", "item": "A"}, {"password": "hidden2", "item": "B"}),
+        (["x" * 70000], ["y" * 70000]),
+    ],
+)
+def test_ambiguous_retries_are_not_aligned_by_output_or_unreliable_input(tmp_path, values):
+    from tracediff.report import gate
+
+    x, y = values
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, x, 1), lookup(2, y, 2, ms=15)],
+        [lookup(3, y, 2, ms=15), lookup(4, x, 1, error=True)],
+    )
+    d = compare(a, b)
+    assert "AMBIGUOUS_ALIGNMENT" in d["warnings"]
+    assert d["summary"]["error"] == 1 and not d["summary"]["latency_regressions"]
+    assert not d["summary"]["output_drifts"]
+    assert all(n["alignment"]["method"] == "position" for n in d["nodes"])
+    assert all(not n["io_diff"]["comparable"] and not n["exact_match"] for n in d["nodes"])
+    assert gate(d, "warning,error,latency")["failed"] == ["error", "warning"]
+    assert d["nodes"][0]["target"]["output"] == 2  # raw values are not silently paired by result
+
+
+def test_partial_matches_do_not_hide_visible_slowdown_or_swapped_outputs(tmp_path):
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, "A", 1), lookup(2, "B", 2), lookup(3, "retry", 3), lookup(4, "retry", 4)],
+        [lookup(5, "retry", 4), lookup(6, "retry", 3), lookup(7, "B", 1, ms=30), lookup(8, "A", 2)],
+    )
+    d = compare(a, b)
+    assert d["summary"]["output_drifts"] == 2
+    assert d["summary"]["latency_regressions"] == 1
+    assert "AMBIGUOUS_ALIGNMENT" in d["warnings"]
+
+
+def test_repeated_names_do_not_claim_reserved_suffixes(tmp_path):
+    data = export(
+        lookup(1, "x", 1),
+        lookup(2, "y", 2),
+        span(3, "lookup#2", 0, 10),
+        lookup(4, "z", 3, key="math::lookup#3"),
+    )
+    a = parse(write(tmp_path / "a.json", data), io=True)
+    assert len({n["node_id"] for n in a["nodes"]}) == 4
+    assert compare(a, a)["summary"]["changed"] == 0
+
+
+def test_reordered_query_cli_exit_codes_and_no_input_in_markdown(tmp_path, capsys):
+    left = [lookup(1, "private-A", 1), lookup(2, "private-B", 2)]
+    right = [lookup(3, "private-B", 2), lookup(4, "private-A", 1)]
+    otel_pair(tmp_path, left, right)
+    cmd = [
+        "otel",
+        str(tmp_path / "before.json"),
+        str(tmp_path / "after.json"),
+        "--io",
+        "--fail-on",
+        "input,output",
+    ]
+    assert main([*cmd, "--format", "markdown"]) == 0
+    output = capsys.readouterr().out
+    assert "private-" not in output and "input" in output
+    right[0] = lookup(3, "private-B", 7)
+    otel_pair(tmp_path, left, right)
+    assert main([*cmd, "--format", "json"]) == 1
+    assert json.loads(capsys.readouterr().out)["gate"]["failed"] == ["output"]
+
+
+def test_explicit_id_wins_even_when_it_is_an_automatic_name(tmp_path):
+    spans = [lookup(1, "x", 10), lookup(2, "y", 20, key="math::lookup")]
+    a, b = otel_pair(tmp_path, spans, list(reversed(spans)))
+    assert {n["node_id"]: n["input"] for n in a["nodes"]} == {
+        "math::lookup": "y",
+        "math::lookup#2": "x",
+    }
+    assert compare(a, b)["summary"]["changed"] == 0
+
+
+def test_id_matching_does_not_coerce_bools_to_numbers(tmp_path):
+    d = compare(
+        *otel_pair(
+            tmp_path,
+            [lookup(1, True, "ok"), lookup(2, 1, "number")],
+            [lookup(3, 1.0, "number"), lookup(4, True, "ok")],
+        )
+    )
+    assert d["summary"]["changed"] == 0 and "AMBIGUOUS_ALIGNMENT" not in d["warnings"]
+
+
+def test_ambiguous_cannot_silently_pass_a_strict_policy(tmp_path):
+    from tracediff.report import gate, report
+
+    d = compare(
+        *otel_pair(
+            tmp_path,
+            [lookup(1, "retry", 0), lookup(2, "retry", 0)],
+            [lookup(3, "retry", 0), lookup(4, "retry", 0)],
+        )
+    )
+    d["gate"] = gate(d, "output,latency")
+    assert "PASS" not in report(d)
+    assert d["gate"]["skipped"] == ["latency", "output"]
+    assert gate(d, "ambiguous")["failed"] == ["ambiguous"]
+    assert d["summary"]["ambiguous"] == 2
+    assert all(n["status"] == "unresolved" for n in d["nodes"])
+
+
+def test_ambiguous_failure_cannot_be_reported_as_recovered(tmp_path):
+    d = compare(
+        *otel_pair(
+            tmp_path,
+            [lookup(1, "retry", 0, error=True), lookup(2, "retry", 0)],
+            [lookup(3, "retry", 0), lookup(4, "retry", 0, error=True)],
+        )
+    )
+    assert d["summary"]["error"] == 1
+    assert not any("recovered" in n["reasons"] for n in d["nodes"])
+
+
+def test_unresolved_parents_cannot_invent_a_topology_failure(tmp_path):
+    from tracediff.report import gate
+
+    def tree(reverse):
+        return [
+            lookup(1, "retry", 1),
+            lookup(2, "retry", 2),
+            span(3, "tax", 0, 10, parent=2 if reverse else 1),
+            span(4, "price", 0, 10, parent=1 if reverse else 2),
+        ]
+
+    a, b = otel_pair(tmp_path, tree(False), tree(True))
+    d = compare(a, b)
+    assert d["summary"]["changed"] == 0
+    assert d["summary"]["edges_added"] == d["summary"]["edges_removed"] == 0
+    assert d["summary"]["unscored_edges"] == len(d["edges"]) == 4
+    assert all(e["scored"] is False for e in d["edges"])
+    assert gate(d, "topology")["skipped"] == ["topology"]
+    assert not gate(d, "topology")["failed"]
+    assert not any(n["exact_match"] for n in d["nodes"])
+    fixed_roots = [span(10, "left", 0, 60), span(11, "right", 0, 60)]
+    d = compare(
+        *otel_pair(
+            tmp_path,
+            [*tree(False), *fixed_roots, span(12, "stable", 0, 15, parent=10)],
+            [*tree(True), *fixed_roots, span(12, "stable", 0, 15, parent=11)],
+        )
+    )
+    assert d["summary"]["edges_added"] == d["summary"]["edges_removed"] == 1
+    assert gate(d, "topology")["failed"] == ["topology"]
+    assert not gate(d, "topology")["skipped"]
+
+
+def test_otlp_trends_never_silently_compare_provisional_ordinals(tmp_path):
+    from tracediff import trends
+    from tracediff.storage.repository import Catalog
+
+    a, b = otel_pair(
+        tmp_path, [lookup(1, "A", 1), lookup(2, "B", 2)], [lookup(3, "B", 2), lookup(4, "A", 1)]
+    )
+    store = Catalog.pair(a, b)
+    with pytest.raises(TraceError) as exc:
+        trends(store.cohort("before", "orders", 5), store.cohort("after", "orders", 5))
+    assert exc.value.code == "UNSTABLE_OTLP_IDS"
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, "A", 1, key="a"), lookup(2, "B", 2, key="b")],
+        [lookup(3, "B", 2, key="b"), lookup(4, "A", 1, key="a")],
+    )
+    assert len(trends([a], [b])["nodes"]) == 2
+
+
+def test_impact_for_otlp_reorder_uses_only_non_payload_identity(tmp_path, capsys):
+    otel_pair(
+        tmp_path,
+        [lookup(1, "private_A", 3), lookup(2, "private_B", 4)],
+        [lookup(3, "private_B", 12), lookup(4, "private_A", 3)],
+    )
+    args = [
+        "otel",
+        str(tmp_path / "before.json"),
+        str(tmp_path / "after.json"),
+        "--format",
+        "impact",
+        "--io",
+        "--fail-on",
+        "input,output,uncovered",
+    ]
+    assert main(args) == 1
+    text = capsys.readouterr().out
+    assert "private_" not in text
+    d = json.loads(text)
+    assert d["summary"]["output_drifts"] == 1
+    assert d["gate"]["failed"] == ["output"] and d["gate"]["skipped"] == ["uncovered"]
+    assert len(d["findings"]) == 1 and d["findings"][0]["same_recorded_input"]
+
+
+def test_otlp_output_gaps_do_not_invalidate_alignment_or_hide_a_visible_edit(tmp_path):
+    from tracediff.report import gate
+
+    a, b = otel_pair(
+        tmp_path,
+        [lookup(1, "A", {"large": "x" * 70000, "fee": 0}), lookup(2, "B", 1)],
+        [lookup(3, "B", 1), lookup(4, "A", {"large": "x" * 70000, "fee": 600})],
+    )
+    d = compare(a, b)
+    n = next(x for x in d["nodes"] if x["base"]["input"] == "A")
+    assert n["base"]["capture_gaps"] == {"output": ["/large"]}
+    assert n["alignment"]["method"] == "input"
+    assert n["io_diff"]["comparable"] and not n["io_diff"]["output_comparable"]
+    assert n["io_diff"]["output_ops"] == [
+        {"op": "replace", "path": "/fee", "before": 0, "after": 600}
+    ]
+    assert gate(d, "output,skipped")["failed"] == ["output"]

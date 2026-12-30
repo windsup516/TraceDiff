@@ -45,6 +45,9 @@ class Snapshot:
         self.keys = _DEFAULTS | {key_name(k) for k in redact_keys}
         self.max_chars = max_chars
         self.warnings = set()
+        # Per-field and per-snapshot: replacing a value replaces its gaps too.
+        self.gaps = {}
+        self._gap_sizes = {}
         self.known = set()
         if mode == "metadata":
             self.warnings.add("METADATA_ONLY")
@@ -57,41 +60,70 @@ class Snapshot:
                 value = value.replace(secret, MASK)
         return value.encode("utf-8", "replace").decode("utf-8")
 
-    def scrub(self, value):
+    def _missing(self, field, path, warning):
+        # Pointers describe the stored value, never the missing content. The
+        # size cap prevents arbitrary input from exploding this side channel.
+        self.warnings.add(warning)
+        if not field:
+            return
+        gaps = self.gaps.setdefault(field, [])
+        if gaps == [""]:
+            return
+        pointer = "".join("/" + k.replace("~", "~0").replace("/", "~1") for k in path)
+        size = self._gap_sizes.get(field, 0) + len(pointer)
+        if not pointer or len(pointer) > 1020 or size > self.max_chars or len(gaps) >= 128:
+            gaps[:] = [""]
+        elif pointer not in gaps:
+            self._gap_sizes[field] = size
+            gaps.append(pointer)
+
+    def scrub(self, value, field=None, path=()):
         if isinstance(value, str):
-            return self.text(value)
+            cleaned = self.text(value)
+            if field and cleaned != value:
+                self._missing(field, path, "REDACTED")
+            return cleaned
         if isinstance(value, list):
-            return [self.scrub(v) for v in value]
+            return [self.scrub(v, field, (*path, str(i))) for i, v in enumerate(value)]
         if isinstance(value, dict):
-            return {k: self.scrub(v) for k, v in value.items()}
+            return {k: self.scrub(v, field, (*path, k)) for k, v in value.items()}
         return value
 
-    def take(self, obj):
+    def take(self, obj, field=None):
         if self.mode == "metadata":
             return None
         seen = set()
         budget = self.max_chars
+        path = []
+        if field:
+            self.gaps.pop(field, None)
+            self._gap_sizes.pop(field, None)
+
+        def missing(warning="TRUNCATED"):
+            self._missing(field, path, warning)
 
         def walk(value, depth):
             nonlocal budget
             budget -= 1
             if budget < 0 or depth > 24:
-                self.warnings.add("TRUNCATED")
+                missing()
                 return "[TRUNCATED]"
             if value is None or type(value) in (int, bool):
                 return value
             if type(value) is float and math.isfinite(value):
                 return value
             if isinstance(value, str):
-                part = value[:budget]
-                budget -= len(part)
-                if len(part) < len(value):
-                    self.warnings.add("TRUNCATED")
-                    part += "…[TRUNCATED]"
-                return part
+                if len(value) > budget:
+                    # Leave a small reserve for later keys and short siblings.
+                    missing()
+                    size = max(0, budget - (min(64, self.max_chars // 4) if depth else 0))
+                    budget -= size
+                    return value[:size] + "…[TRUNCATED]"
+                budget -= len(value)
+                return value
             if isinstance(value, (dict, list, tuple)):
                 if id(value) in seen:
-                    self.warnings.add("CYCLE")
+                    missing("CYCLE")
                     return "[CYCLE]"
                 seen.add(id(value))
                 try:
@@ -115,30 +147,46 @@ class Snapshot:
                                     and len(self.known) < 128
                                 ):
                                     self.known.add(item)
+                                if field:
+                                    path.append(key)
+                                    missing("REDACTED")
+                                    path.pop()
                                 result[key] = MASK
                             else:
+                                path.append(key)
                                 result[key] = walk(item, depth + 1)
+                                path.pop()
                     else:
                         result = []
                         for item in islice(value, 1000):
                             if budget < 0:
                                 self.warnings.add("TRUNCATED")
                                 break
+                            path.append(str(len(result)))
                             result.append(walk(item, depth + 1))
+                            path.pop()
                     if len(result) < len(value):
-                        self.warnings.add("TRUNCATED")
+                        # Unknown keys or tail: the container itself is incomplete.
+                        missing()
                     return result
                 finally:
                     seen.remove(id(value))
-            self.warnings.add("UNSUPPORTED_TYPE")
+            missing("UNSUPPORTED_TYPE")
             return "[UNSUPPORTED]"
 
         try:
-            result = self.scrub(walk(obj, 0))
-            if len(json.dumps(result, ensure_ascii=False)) > self.max_chars + 32:
-                self.warnings.add("TRUNCATED")
+            result = self.scrub(walk(obj, 0), field)
+            if (
+                len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+                > self.max_chars + 32
+            ):
+                missing()
                 return "[TRUNCATED]"
             return result
         except Exception:
-            self.warnings.add("UNSUPPORTED_TYPE")
+            path.clear()
+            missing("UNSUPPORTED_TYPE")
             return "[UNSUPPORTED]"
+        finally:
+            if field in self.gaps:
+                self.gaps[field].sort()

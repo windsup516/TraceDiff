@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime
 from decimal import Decimal
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
+from .measurement import MAX_IO_LIMIT, MODE, RUNTIME
+
 MAX_NODES = 5000
 MAX_DEPTH = 64
+SCOPES = ("module", "class", "function")
 
 
 class TraceError(ValueError):
@@ -82,6 +86,40 @@ def _common(obj: Any, kind: str) -> None:
 
 def validate_meta(meta: dict) -> None:
     _common(meta, "run_end")
+    if "measurement" in meta:
+        stamp = meta["measurement"]
+        if (
+            not isinstance(stamp, dict)
+            or stamp.keys() - {"io_limit", "max_chars"} not in (set(MODE), set(MODE + RUNTIME))
+            or (
+                "max_chars" in stamp
+                and (
+                    type(stamp["max_chars"]) is not int
+                    or not 64 <= stamp["max_chars"] <= 1_000_000
+                    or not stamp["io"]
+                    or stamp["collector"] != "sdk"
+                )
+            )
+            or (
+                "io_limit" in stamp
+                and (
+                    type(stamp["io_limit"]) is not int
+                    or not 1 <= stamp["io_limit"] <= MAX_IO_LIMIT
+                    or not stamp["io"]
+                    or stamp["collector"] == "sdk"
+                )
+            )
+            or stamp["collector"] not in ("settrace", "sdk", "settrace+monitoring")
+            or type(stamp["lines"]) is not bool
+            or type(stamp["io"]) is not bool
+            or (stamp["lines"] and stamp["collector"] != "settrace")
+            or any(
+                not isinstance(stamp[k], str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", stamp[k])
+                for k in RUNTIME
+                if k in stamp
+            )
+        ):
+            raise TraceError("INVALID_MEASUREMENT")
     check_ms(meta.get("duration_ms"))
     if type(meta.get("node_count")) is not int or not 0 <= meta["node_count"] <= MAX_NODES:
         raise TraceError("INVALID_NODE_COUNT")
@@ -104,6 +142,7 @@ def _profile(n):
                 raise TraceError("INVALID_PROFILE")
         if (
             p["end_line"] < p["line"]
+            or ("scope" in p and p["scope"] not in SCOPES)
             or type(p.get("io_count")) is not int
             or not 0 <= p["io_count"] <= p["calls"]
             or not isinstance(p.get("callers"), dict)
@@ -112,6 +151,23 @@ def _profile(n):
             raise TraceError("INVALID_PROFILE")
         for key in ("self_ms", "mean_ms", "max_ms"):
             check_ms(p.get(key))
+        if "unobservable_lines" in p:
+            unknown = p["unobservable_lines"]
+            if (
+                not isinstance(unknown, list)
+                or any(type(x) is not int or not p["line"] <= x <= p["end_line"] for x in unknown)
+                or unknown != sorted(set(unknown))
+            ):
+                raise TraceError("INVALID_PROFILE")
+        if "hit_lines" in p:
+            hits = p["hit_lines"]
+            if (
+                not isinstance(hits, list)
+                or any(type(x) is not int or x < 1 for x in hits)
+                or hits != sorted(set(hits))
+                or p.get("line_metrics")
+            ):
+                raise TraceError("INVALID_PROFILE")
         if "call_us" in p and (
             not isinstance(p["call_us"], list)
             or len(p["call_us"]) > min(p["calls"], 128)
@@ -134,6 +190,10 @@ def _profile(n):
             len(p["intervals"]) > 128
             or any(not no or not hits for no, hits, _ in p["line_metrics"])
             or len({row[0] for row in p["line_metrics"]}) != len(p["line_metrics"])
+            or set(p.get("unobservable_lines", ())).intersection(p.get("hit_lines", ()))
+            or set(p.get("unobservable_lines", ())).intersection(
+                row[0] for row in p["line_metrics"]
+            )
         ):
             raise TraceError("INVALID_PROFILE")
     if "source_index" in n:
@@ -146,6 +206,7 @@ def _profile(n):
                 raise TraceError("INVALID_SOURCE")
             if (
                 not isinstance(s.get("lines"), list)
+                or ("scope" in s and s["scope"] not in SCOPES)
                 or any(type(s.get(key)) is not int or s[key] < 1 for key in ("line", "end_line"))
                 or s["end_line"] < s["line"]
             ):
@@ -161,6 +222,46 @@ def _profile(n):
                 ):
                     raise TraceError("INVALID_SOURCE")
 
+            if "bindings" in s:
+                available = {line[0] for line in s["lines"]}
+                if not isinstance(s["bindings"], list):
+                    raise TraceError("INVALID_SOURCE")
+                for mark in s["bindings"]:
+                    if (
+                        not isinstance(mark, list)
+                        or len(mark) != 3
+                        or type(mark[0]) is not int
+                        or mark[0] not in available
+                        or mark[1] not in ("definition", "decorator")
+                        or not _label(mark[2])
+                    ):
+                        raise TraceError("INVALID_SOURCE")
+                    available.remove(mark[0])
+
+
+def _pointer(value, pointer):
+    """A gap describes an existing recorded value, never an arbitrary filter."""
+    if not isinstance(pointer, str) or len(pointer) > 1024:
+        return False
+    if not pointer:
+        return True
+    if not pointer.startswith("/") or re.search(r"~(?![01])", pointer):
+        return False
+    for part in pointer.split("/")[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        elif (
+            isinstance(value, list)
+            and len(key) <= len(str(len(value)))
+            and re.fullmatch(r"0|[1-9][0-9]*", key)
+            and int(key) < len(value)
+        ):
+            value = value[int(key)]
+        else:
+            return False
+    return True
+
 
 def validate_node(n: dict) -> None:
     _common(n, "node")
@@ -171,9 +272,23 @@ def validate_node(n: dict) -> None:
     check_ms(n.get("latency_ms"))
     if type(n.get("start_us")) is not int or not 0 <= n["start_us"] <= 10**18:
         raise TraceError("INVALID_START")
+    if "otel_key" in n and not _label(n["otel_key"]):
+        raise TraceError("INVALID_NODE_ID")
     notes = n.get("capture_warnings", [])
     if not isinstance(notes, list) or not all(_label(x) for x in notes):
         raise TraceError("INVALID_CAPTURE_WARNINGS")
+    if "capture_gaps" in n:
+        gaps = n["capture_gaps"]
+        if not isinstance(gaps, dict) or gaps.keys() - {"input", "output"}:
+            raise TraceError("INVALID_CAPTURE_GAPS")
+        for field, paths in gaps.items():
+            if (
+                not isinstance(paths, list)
+                or not 1 <= len(paths) <= 128 * MAX_IO_LIMIT
+                or not all(_pointer(n[field], p) for p in paths)
+                or len(set(paths)) != len(paths)
+            ):
+                raise TraceError("INVALID_CAPTURE_GAPS")
     if not isinstance(n.get("tags", {}), dict):
         raise TraceError("INVALID_TAGS")
     if n["parent_id"] is not None and not _label(n["parent_id"]):

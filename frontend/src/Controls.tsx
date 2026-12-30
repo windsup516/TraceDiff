@@ -1,3 +1,4 @@
+import { version } from '../package.json'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   AlertTriangle,
@@ -19,8 +20,18 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react'
-import { clipId, CopyButton, dateLabel, Delta, IconButton, Modal, num, useT } from './core'
-import type { Config, Listing, Meta, Preview, Report, Side, T } from './types'
+import {
+  clipId,
+  CopyButton,
+  dateLabel,
+  Delta,
+  IconButton,
+  measurementLabel,
+  Modal,
+  num,
+  useT,
+} from './core'
+import type { Config, Listing, Meta, Preview, Report, Side, T, Status } from './types'
 import { download, markdown } from './api'
 
 export function Popover({
@@ -353,8 +364,7 @@ export function ConfigModal({
   )
 }
 
-export type Filter =
-  'all' | 'regressions' | 'drifts' | 'affected' | 'error' | 'added' | 'changed' | 'removed' | 'unchanged'
+export type Filter = 'all' | 'regressions' | 'drifts' | 'affected' | Status
 export function SummaryBar({
   diff,
   filter,
@@ -366,10 +376,21 @@ export function SummaryBar({
 }) {
   const t = useT()
   const s = diff.summary
-  const states = ['changed', 'added', 'removed', 'error', 'unchanged'] as const
+  const states: Status[] = ['changed', 'added', 'removed', 'error', 'unchanged']
+  if (s.unresolved) states.push('unresolved')
   return (
-    <div className="summary panel">
-      <div className="wall-time">
+    <div className={s.unresolved ? 'summary panel with-unresolved' : 'summary panel'}>
+      <div
+        className="wall-time"
+        title={
+          diff.timing_check.status === 'unverified'
+            ? t(
+                '两侧均无完整运行环境记录，按原规则比较。',
+                'Runtime unverified. Using legacy thresholds.',
+              )
+            : measurementLabel(diff.base_run, t) + ' → ' + measurementLabel(diff.target_run, t)
+        }
+      >
         <span className="metric-label">
           <Clock3 size={15} />
           {t('总耗时', 'Wall time')}
@@ -385,6 +406,7 @@ export function SummaryBar({
       {states.map((state) => {
         const labels = {
           unchanged: t('一致', 'Unchanged'),
+          unresolved: t('待核对', 'Unresolved'),
           changed: t('变更', 'Changed'),
           added: t('新增', 'Added'),
           removed: t('移除', 'Removed'),
@@ -554,8 +576,8 @@ export function HelpModal({ close }: { close: () => void }) {
   const sample = snippet(t)
   const offline = import.meta.env.MODE === 'standalone'
   const watch = offline
-    ? 'python3 TraceDiff-0.2.0.pyz watch --lines main.py'
-    : 'python3 -m tracediff watch --lines main.py'
+    ? `python3 TraceDiff-${version}.pyz watch main.py`
+    : 'python3 -m tracediff watch main.py'
   return (
     <Modal title={t('接入自己的项目', 'Connect your project')} onClose={close} wide>
       <div className="dialog-body stack">
@@ -567,7 +589,7 @@ export function HelpModal({ close }: { close: () => void }) {
           {offline ? (
             <>
               <a
-                href="https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz"
+                href={`https://github.com/windsup516/TraceDiff/releases/download/v${version}/TraceDiff-${version}.pyz`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -595,8 +617,14 @@ export function HelpModal({ close }: { close: () => void }) {
         </div>
         <p>
           {t(
-            '首次运行记录基准。默认不存源码和参数；在脚本名前加 --source 或 --io 可记录源码片段或输入输出样本。不想自动重跑就把 watch 改成 run。',
-            'The first run is the baseline. Add --source or --io before the script to include source snippets or I/O samples. Use run instead of watch for one execution.',
+            '首次运行记录基准。默认不存源码和参数；在脚本名前加 --source 或 --io 可记录源码片段或输入输出样本（每个函数默认前 8 次）。不想自动重跑就把 watch 改成 run。',
+            'The first run is the baseline. Add --source or --io before the script to include source snippets or I/O samples (first 8 calls per function by default). Use run instead of watch for one execution.',
+          )}
+        </p>
+        <p>
+          {t(
+            '默认记录函数耗时。Python 3.12+ 可加 --hits 检查修改行是否执行；需要逐行计时再用 --lines，开销更高。两次采集请保持相同选项。',
+            'Function timing is the default. On Python 3.12+, add --hits for line presence or --lines for higher-cost line timing. Use the same options for both runs.',
           )}
         </p>
         <details>

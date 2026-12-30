@@ -9,17 +9,20 @@ import sys
 import time
 import traceback
 from collections import Counter
+from contextlib import nullcontext
 
 from ..engine import TraceError, compare
+from ..engine.measurement import DEFAULT_IO_LIMIT
 from ..engine.source_diff import uncovered
+from ..sdk.arguments import business_args
 from ..sdk.serializer import Snapshot
 from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
+from .hits import line_hits
 from .sources import SourceIndex, digest
 
 MAX_INTERVALS = 128
-MAX_IO = 8
 
 
 def _ms(ns):
@@ -36,6 +39,8 @@ class Function:
         self.call_us = []
         self.max_call = 1
         self.lines = {}
+        self.hit_lines = None
+        self.line_code = None
         self.pairs = []
         self.failure = None
         self.notices = set()
@@ -44,6 +49,7 @@ class Function:
         s = self.symbol
         profile = {
             "file": s["file"],
+            "scope": s["scope"],
             "line": s["line"],
             "end_line": s["end_line"],
             "code_hash": s["hash"],
@@ -61,6 +67,23 @@ class Function:
             ],
             "io_count": len(self.pairs),
         }
+
+        if self.hit_lines is not None:
+            profile["hit_lines"] = sorted(self.hit_lines)
+
+        if self.line_code is not None:
+            # Do this once after the timed workload, not on every trace event.
+            # Folded constants and continuation lines may have no instruction
+            # at their physical location on this interpreter.
+            possible = {no for start, end, no in self.line_code.co_lines() if start < end}
+            unknown = sorted(
+                {line[0] for line in s["lines"]}
+                - possible
+                - self.lines.keys()
+                - (self.hit_lines or set())
+            )
+            if unknown:
+                profile["unobservable_lines"] = unknown
 
         def samples(i):
             values = [p[i] for p in self.pairs]
@@ -81,9 +104,19 @@ class Function:
             "error": self.failure,
             "profile": profile,
         }
+        # Gaps follow call entry order even for recursion / interleaved awaits.
+        gaps = {}
+        for i, (_, _, losses) in enumerate(self.pairs):
+            for field, pointers in losses.items():
+                if field == "output" and self.failure:
+                    continue
+                prefix = f"/{i}" if len(self.pairs) > 1 else ""
+                gaps.setdefault(field, []).extend(prefix + p for p in pointers)
+        if gaps:
+            row["capture_gaps"] = gaps
         if not with_io:
             self.notices.add("METADATA_ONLY")
-        elif self.calls > MAX_IO:
+        elif s["scope"] == "function" and self.calls > len(self.pairs):
             self.notices.add("SAMPLED_IO")
         if self.notices:
             row["capture_warnings"] = sorted(self.notices)
@@ -93,7 +126,9 @@ class Function:
 class Profiler:
     """Record main-thread Python execution. Active segments exclude yield/await suspension."""
 
-    def __init__(self, index, with_io, lines):
+    def __init__(self, index, with_io, lines, observe=None, io_limit=DEFAULT_IO_LIMIT):
+        self.io_limit = io_limit
+        self.observe = observe
         self.index = index
         self.with_io = with_io
         self.lines = lines
@@ -158,7 +193,11 @@ class Profiler:
     def _enter(self, key, frame, now):
         if key not in self.stats:
             self.stats[key] = Function(self.index.symbols[key], now)
+            if self.lines or self.observe is not None:
+                self.stats[key].line_code = frame.f_code
         step = self.stats[key]
+        if self.observe is not None:
+            self.observe(frame.f_code, step)
         resumed = self.suspended.pop(id(frame), None)
         if self.stack:
             parent = self.stack[-1]
@@ -175,7 +214,9 @@ class Profiler:
             step.call_us.append(0)
         snap = None
         pair = None
-        if self.with_io and step.calls <= MAX_IO:
+        # Module/class frames may return an implicit None or a __class__
+        # cell. Neither is a captured business result.
+        if self.with_io and step.symbol["scope"] == "function" and step.calls <= self.io_limit:
             code = frame.f_code
             n = (
                 code.co_argcount
@@ -186,10 +227,10 @@ class Profiler:
             names = code.co_varnames[:n]
             snap = Snapshot("full", (), 4096)
             values = frame.f_locals
-            inputs = snap.take(
-                {k: values[k] for k in names if k in values and k not in {"self", "cls"}}
-            )
-            pair = [inputs, None]
+            args = {k: values[k] for k in names if k in values}
+            inputs = snap.take(business_args(args, code), "input")
+            step.notices.update(snap.warnings)
+            pair = [inputs, None, snap.gaps]
             step.pairs.append(pair)
             if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR):
                 step.notices.add("GENERATOR_OUTPUT_OMITTED")
@@ -248,7 +289,9 @@ class Profiler:
         snap = state["snapshot"]
         if snap:
             if "GENERATOR_OUTPUT_OMITTED" not in step.notices:
-                state["pair"][1] = snap.take(arg)
+                state["pair"][1] = snap.take(arg, "output")
+                if snap.known:
+                    state["pair"][0] = snap.scrub(state["pair"][0], "input")
             step.notices.update(snap.warnings)
         if exc is not None and not opcode.startswith(("RETURN", "YIELD")):
             self.failed(step, exc)
@@ -318,14 +361,29 @@ def case_id(args, index):
 
 
 def execute(args):
+    with line_hits() if args.hits else nullcontext() as observe:
+        return _execute(args, observe)
+
+
+def _execute(args, observe):
     index = SourceIndex(args.script, args.root, args.source)
     stamp = index.stamp()
     case = case_id(args, index)
     directory = trace_dir(args.dir).resolve()
     catalog = Catalog(directory)
     prior = next((m for m in catalog.rows if m["case_id"] == case), None)
-    writer = RunWriter(args.label or index.version, case, directory)
-    observer = Profiler(index, args.io, args.lines)
+    writer = RunWriter(
+        args.label or index.version,
+        case,
+        directory,
+        collector="settrace+monitoring" if args.hits else "settrace",
+        io=args.io,
+        lines=args.lines,
+    )
+    limit = args.io_limit or DEFAULT_IO_LIMIT
+    if limit != DEFAULT_IO_LIMIT:
+        writer.measurement["io_limit"] = limit
+    observer = Profiler(index, args.io, args.lines, observe, limit)
     writer.start()
     old = (sys.argv, sys.path, sys.gettrace(), sys.pycache_prefix, sys.dont_write_bytecode)
     result = 0
@@ -382,10 +440,25 @@ def report_execution(current, catalog, prior, path):
         say(
             f"{n['name'][:32]:32} {p['calls']:7d} {n['latency_ms']:13.3f} {p['self_ms']:13.3f} {p['mean_ms']:13.3f}"
         )
+    sampled = [n for n in current["nodes"] if "SAMPLED_IO" in n.get("capture_warnings", ())]
+    if sampled:
+        say(
+            "Partial I/O:",
+            len(sampled),
+            "function(s); first",
+            meta["measurement"].get("io_limit", DEFAULT_IO_LIMIT),
+            "calls only. Use --io-limit or isolate the case.",
+        )
     if prior:
         try:
             data = compare(catalog.get(prior["run_id"]), current)
             say("Compared with", prior["version"])
+            if "SOURCE_INDEX_MISMATCH" in data["warnings"]:
+                say(
+                    "Source fingerprints differ in format. Recapture both sides before checking edits."
+                )
+            if data["timing_check"]["status"] == "incomparable":
+                say("Timing comparison skipped:", ", ".join(data["warnings"]))
             for n in data["nodes"]:
                 if n["io_diff"]["output_changed"]:
                     say(
@@ -399,9 +472,15 @@ def report_execution(current, catalog, prior, path):
                         if edit["hit_after"]
                         else "no line hit"
                     )
+                if edit.get("unknown_after"):
+                    marker = (
+                        marker + " · " if uncovered(edit) else ""
+                    ) + "some line evidence unavailable"
                 loc = edit["after_lines"] or edit["before_lines"]
                 pair = next((n for n in data["nodes"] if n["node_id"] == edit["node_id"]), None)
                 delta = pair and pair["latency"]["delta_ms"]
+                if pair and pair["latency"]["trend"] == "incomparable":
+                    delta = None
                 change = f" · {delta:+.3f} ms" if delta is not None else ""
                 say(
                     f"  {edit['kind']} · {edit['name']} · {edit['file']}:{','.join(map(str, loc[:12]))} · {marker}{change}"

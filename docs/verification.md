@@ -24,6 +24,24 @@ python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --i
 # Route: +12 ms, +60%. One new step. Two output drifts.
 ```
 
+<a id="execution-evidence"></a>
+## Execution evidence / 执行证据验收
+
+Run these tests from the source tree with pytest. They exercise real captures in temporary directories, including `--lines` and, on Python 3.12+, `--hits`.
+
+```bash
+python3 -m pytest -q tests/integration/test_execution_scopes.py tests/sdk/test_capture_evidence.py
+```
+
+| 操作 | 验收标准 |
+|---|---|
+| 将 `def price(r=rate)` 移过 `rate=6` | 返回 50 → 60，函数 ID 稳定，版本指纹变化，`code` 失败 |
+| 修改默认值、装饰器或类属性 | 命中所属的外层或类体，不把定义事件当作函数体执行。不可观测的行标记为未知 |
+| 普通函数 `cls=5 → 6` | 有输入变化，不再提示「同输入不同输出」 |
+| 相同 120 字符串、SDK 预算 64 与 256 | 无输出漂移；耗时不可比；严格检查因 `skipped` 退出 1 |
+| 同时修改未截断的金额 | 仅金额产生输出变化，`output` 失败优先于跳过 |
+| 生成器只修改 `yield` 值 | 不声称采到了产出；`output` 跳过，`output,skipped` 退出 1；正常函数返回 `None` 可比 |
+
 ## Engineering checks
 
 Install development tooling as in [CONTRIBUTING.md](../CONTRIBUTING.md). Python tests run on 3.10 through 3.14; CI uses Ubuntu and a minimum 85% Python statement coverage. The local release checks use macOS arm64. The tests cover status precedence, strict threshold edges, graph cycles and renames, JSON/text operations, capture boundaries, asynchronous isolation, script failures, same-second saves, recursive timings, repeated calls, multiple files, OTLP, API, suites, and portable builds.
@@ -38,6 +56,32 @@ npm test
 
 The Chromium suite follows a real local import through two saves, pauses and resumes the view, browses a 1,500-node fixture, exercises a narrow viewport, inspects per-call timelines and checks exports. It compares complete JSON reports from both engines for the electricity, gateway and 429 pairs with no external resource requests from the standalone viewer. This is a contract check on specific fixtures, not a claim that every browser and input will behave identically.
 
+<a id="profile-cost"></a>
+## Profiler overhead and timing mismatch
+
+Run `python3 -m scripts.benchmark_profile --iterations 100000 --repeats 5` from the source tree. It starts fresh interpreters, rotates mode order, discards one warmup per mode and reports all measurements. The workload times the function call itself using `perf_counter_ns`, not TraceDiff's adjusted self-time estimate or interpreter startup. Each captured run uses `--io`. On Python below 3.12 the script omits `--hits`.
+
+One macOS arm64 / CPython 3.12.13 run, 100,000 integer additions:
+
+| Mode | Median ms | What was recorded |
+|---|---:|---|
+| Native | 1.413 | Workload clock only |
+| Function | 2.841 | Function profile and sampled I/O |
+| `--hits` | 2.825 | Function profile, sampled I/O and line presence |
+| `--lines` | 93.452 | Function profile, sampled I/O, line counts and line timings |
+
+The small difference between function-only and presence-only is noise, not a speedup claim. This benchmark favors one hot loop. Call-heavy programs, many distinct lines and large I/O can behave very differently. The script also checks that the observed lines of this workload agree and that the cross-mode comparison flags a mismatch, not a regression. There is no hardware-dependent timing assertion in CI.
+
+```bash
+python3 -m pytest -q tests/engine/test_measurement.py tests/integration/test_measurement_cli.py
+python3 -m pytest -q tests/integration/test_otel.py tests/integration/test_hits.py tests/integration/test_impact.py
+python3 -m pytest -q tests/integration/test_io_limit.py tests/integration/test_suite.py
+```
+
+The OTLP tests change the order independently of the output. An unchanged pair must not trip input/output checks. One changed result must trip exactly the output check. Duplicate inputs without distinguishing context must not be aligned by their outputs. Test the real checkout as above to ensure the six-yuan error is still caught.
+
+The [sampling tests](../tests/integration/test_io_limit.py) use 12 calls, perturb only call 9, and compare the default first 8 with `--io --io-limit 12`. Expect a capture warning with the default, one real drift with the extended budget on both sides, and no fabricated tail removals when only the budget changes. Generator and suspended returns must not be treated as JSON nulls. Run `diff demo-v1 demo-v2 --demo --fail-on uncovered,skipped` with the TraceDiff CLI: these SDK traces lack a Python source index, so the strict policy should exit 1 with `uncovered` skipped.
+
 ## SDK cost example
 
 `python3 -m scripts.benchmark --runs 200` on macOS arm64, Python 3.12.13. Eight small sequential calls per run, 128 characters per input, five warmups per mode. Whole-loop wall time **including** synchronous file publication, excluding subsequent file cleanup. This measures the SDK, not the automatic profiler or the browser.
@@ -45,8 +89,8 @@ The Chromium suite follows a real local import through two saves, pauses and res
 | mode | P50 ms | P95 ms | last file bytes |
 |---|---:|---:|---:|
 | plain | 0.0003 | 0.0003 | 0 |
-| disabled | 0.0232 | 0.0263 | 0 |
-| metadata | 0.3538 | 0.4538 | 2686 |
-| full | 0.5138 | 0.6391 | 3545 |
+| disabled | 0.0239 | 0.0296 | 0 |
+| metadata | 0.3593 | 0.4136 | 2829 |
+| full | 0.5081 | 0.5752 | 3688 |
 
 本机验证不代表生产 SLA。用 `--runs`、`--nodes`、`--chars` 调整样本量、节点数和输入长度。在目标主机用实际负载测试采集开销；自动分析尤其是 `--lines` 可能明显改变运行时间。对优化结论应在关闭分析器后独立复测。

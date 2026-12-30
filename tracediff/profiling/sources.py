@@ -96,10 +96,15 @@ class SourceIndex:
             ) from exc
         self._imports(path, tree)
         lines = source.split("\n")
+        # A declaration is executed by its enclosing module, class or
+        # function. Only its suite belongs to the new frame. Keep the header
+        # in statement order: moving it past an assignment can change defaults.
         owners = {}
+        inline = {}
+        bindings = {}
         symbols = []
 
-        def add(qualname, first, last, code_name):
+        def add(qualname, first, last, code_name, scope):
             label = rel if not qualname else ".".join(qualname)
             base = rel + "::" + (".".join(qualname) or "<module>")
             key = base
@@ -113,32 +118,53 @@ class SourceIndex:
                 "file": rel,
                 "line": first,
                 "end_line": last,
+                "scope": scope,
                 "lines": [],
             }
             self.symbols[key] = item
             symbols.append(item)
             self.lookup[(str(path), code_name, first)] = key
-            for line in range(first, last + 1):
-                owners[line] = item
-            if path == self.entry and not qualname:
-                self.root_key = key
-            return key
+            return item
 
-        add([], 1, max(1, len(lines)), "<module>")
+        module = add([], 1, max(1, len(lines)), "<module>", "module")
+        if path == self.entry:
+            self.root_key = module["id"]
 
-        def visit(node, parents):
+        def declaration_start(node):
+            # A parenthesized decorator can begin above the expression's AST line.
+            if not getattr(node, "decorator_list", None):
+                return node.lineno
+            no = node.decorator_list[0].lineno
+            while no > 1 and not lines[no - 1].lstrip().startswith("@"):
+                no -= 1
+            return no
+
+        def visit(node, parents, enclosing):
             for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    name = [*parents, child.name]
-                    lineno = min([child.lineno] + [d.lineno for d in child.decorator_list])
-                    add(name, lineno, child.end_lineno, child.name)
-                    visit(child, name)
-                elif isinstance(child, ast.ClassDef):
-                    visit(child, [*parents, child.name])
-                else:
-                    visit(child, parents)
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    visit(child, parents, enclosing)
+                    continue
+                name = [*parents, child.name]
+                first = min([child.lineno] + [d.lineno for d in child.decorator_list])
+                scope = "class" if isinstance(child, ast.ClassDef) else "function"
+                item = add(name, first, child.end_lineno, child.name, scope)
+                body = child.body[0]
+                # The first statement of a class or outer function may itself
+                # be decorated. Its @ lines already execute in the new frame.
+                start = declaration_start(body)
+                for no in range(declaration_start(child), start + 1):
+                    phase = "decorator" if no < child.lineno else "definition"
+                    bindings[no] = (enclosing, phase, item["name"])
+                # AST columns are UTF-8 byte offsets; tokenize counts characters.
+                # A single physical line can belong to two distinct frames.
+                if not isinstance(body, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    column = len(lines[body.lineno - 1].encode()[: body.col_offset].decode())
+                    inline[body.lineno] = (column, enclosing)
+                for no in range(start, child.end_lineno + 1):
+                    owners[no] = item
+                visit(child, name, item)
 
-        visit(tree, [])
+        visit(tree, [], module)
         tokens = {}
         depth = 0
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
@@ -154,13 +180,19 @@ class SourceIndex:
             }:
                 # A multiline string may be edited without touching its first line.
                 for offset, part in enumerate(tok.string.split("\n")):
-                    tokens.setdefault(tok.start[0] + offset, []).append([depth, tok.type, part])
-        for no, parts in tokens.items():
-            if no in owners:
-                line = [no, digest(parts)]
-                if self.include_source:
-                    line.append(lines[no - 1][:500])
-                owners[no]["lines"].append(line)
+                    no = tok.start[0] + offset
+                    owner = owners.get(no, module)
+                    if no in inline and not offset and tok.start[1] < inline[no][0]:
+                        owner = inline[no][1]
+                    tokens.setdefault((owner["id"], no), []).append([depth, tok.type, part])
+        for (key, no), parts in tokens.items():
+            symbol = self.symbols[key]
+            line = [no, digest(parts)]
+            if self.include_source:
+                line.append(lines[no - 1][:500])
+            symbol["lines"].append(line)
+            if no in bindings and bindings[no][0] is symbol:
+                symbol.setdefault("bindings", []).append([no, *bindings[no][1:]])
         for symbol in symbols:
             symbol["hash"] = digest([line[1] for line in symbol["lines"]])
 

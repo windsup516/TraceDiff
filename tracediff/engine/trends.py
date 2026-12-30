@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .latency import latency
+from .measurement import check_timing
 from .validation import TraceError, check_thresholds, validate_run
 
 
@@ -23,12 +24,16 @@ def _stats(rows, field):
     }
 
 
-def _metric(left, right, field, threshold, floor, minimum):
+def _metric(left, right, field, threshold, floor, minimum, comparable):
     base = _stats(left, field)
     target = _stats(right, field)
-    p50, p95 = (latency(base[x], target[x], threshold, floor) for x in ("p50", "p95"))
+    p50, p95 = (
+        latency(base[x], target[x], threshold, floor, comparable=comparable) for x in ("p50", "p95")
+    )
     if not left or not right:
         signal = "added" if right else "removed"
+    elif not comparable:
+        signal = "incomparable"
     elif min(len(left), len(right)) < minimum:
         signal = "insufficient"
     elif p50["regressed"] and p95["regressed"]:
@@ -62,6 +67,14 @@ def trends(
         ids = set()
         for run in runs:
             index = validate_run(run)
+            # A cohort has no pair-specific remapping. Never aggregate OTLP
+            # ordinals as if they identify the same request in every sample.
+            if run["meta"].get("origin") == "otlp" and any("otel_key" in n for n in index.values()):
+                raise TraceError(
+                    "UNSTABLE_OTLP_IDS",
+                    "OTLP trends require explicit tracediff.node_id on every span. "
+                    "Use the pair comparison for generated identifiers.",
+                )
             versions.add(run["meta"]["version"])
             cases.add(run["meta"]["case_id"])
             ids.add(run["meta"]["run_id"])
@@ -74,7 +87,8 @@ def trends(
             raise TraceError("DUPLICATE_RUN_ID")
     if len(cases) != 1:
         raise TraceError("CASE_MISMATCH")
-    args = (threshold_pct, min_delta_ms, min_samples)
+    timing_check, warnings = check_timing([*base, *target])
+    args = (threshold_pct, min_delta_ms, min_samples, timing_check["status"] != "incomparable")
     overall = _metric([r["meta"] for r in base], [r["meta"] for r in target], "duration_ms", *args)
     nodes = [
         {"node_id": k, "name": names[k], **_metric(a[k], b[k], "latency_ms", *args)}
@@ -87,6 +101,8 @@ def trends(
         "min_samples": min_samples,
         "threshold_pct": threshold_pct,
         "min_delta_ms": min_delta_ms,
+        "timing_check": timing_check,
+        "warnings": warnings,
         "overall": overall,
         "nodes": nodes,
     }

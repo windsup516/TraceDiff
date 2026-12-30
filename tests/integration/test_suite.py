@@ -85,3 +85,20 @@ def test_actual_checkout(tmp_path, capsys):
     assert bad["diagnostics"]["upstream_drift"][0]["node_id"] == "total"
     assert "fee_cents" not in json.dumps(report)
     assert main(["suite", "baseline", "fixed", *args]) == 0
+
+
+def test_suite_names_gates_without_evidence_and_can_require_them(tmp_path, node, run, capsys):
+    for name in ("a", "b"):
+        data = run(
+            node("job", None, input=None, output=None, capture_warnings=["METADATA_ONLY"]),
+            version=name,
+            run_id=name,
+        )
+        (tmp_path / (name + ".jsonl")).write_text(dump_run(data))
+    args = ["suite", "a", "b", "--dir", str(tmp_path), "--fail-on"]
+    assert main([*args, "output"]) == 0
+    text = capsys.readouterr().out.lower()
+    assert "skipped" in text and "output" in text and "pass" not in text
+    assert main([*args, "output,skipped", "--format", "json"]) == 1
+    case = json.loads(capsys.readouterr().out)["cases"][0]
+    assert case["failed"] == ["skipped"] and case["skipped"] == ["output"]

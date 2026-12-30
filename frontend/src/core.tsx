@@ -19,7 +19,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import type { Item, Lang, Status, T, Timing } from './types'
+import type { Item, Lang, Status, T, Timing, Meta } from './types'
 
 export const Locale = createContext<Lang>('zh')
 export const translate =
@@ -27,10 +27,11 @@ export const translate =
   (zh, en) =>
     lang === 'zh' ? zh : en
 export const useT = () => translate(useContext(Locale))
-export const statuses: Status[] = ['unchanged', 'changed', 'added', 'removed', 'error']
+export const statuses: Status[] = ['unchanged', 'changed', 'added', 'removed', 'error', 'unresolved']
 export const stateLabel = (s: Status, t: T) =>
   ({
     unchanged: t('一致', 'Unchanged'),
+    unresolved: t('待核对', 'Unresolved'),
     changed: t('变更', 'Changed'),
     added: t('新增', 'Added'),
     removed: t('移除', 'Removed'),
@@ -38,6 +39,7 @@ export const stateLabel = (s: Status, t: T) =>
   })[s]
 export const badgeIcon: Record<Status, LucideIcon> = {
   unchanged: CircleCheck,
+  unresolved: TriangleAlert,
   changed: TriangleAlert,
   added: CirclePlus,
   removed: CircleMinus,
@@ -56,10 +58,35 @@ export const displayName = (n: Item, t: T) => {
   const en = (n.target ?? n.base)?.tags?.name_en
   return t(n.name, typeof en === 'string' ? en : n.name)
 }
+export function measurementLabel(meta: Meta, t: T) {
+  const m = meta.measurement
+  if (!m) return t('缺少环境记录', 'environment unknown')
+  const method =
+    m.collector === 'sdk'
+      ? 'SDK'
+      : m.collector === 'settrace+monitoring'
+        ? '--hits'
+        : m.lines
+          ? '--lines'
+          : t('函数计时', 'functions')
+  return [
+    method,
+    m.io ? '+ I/O' + (m.io_limit ? ' ×' + m.io_limit : '') : '',
+    m.max_chars ? 'max_chars=' + m.max_chars : '',
+    m.python ? m.implementation + ' ' + m.python : '',
+    m.platform,
+    m.machine,
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
 export function reason(s: string, t: T) {
   const labels: Record<string, string> = {
     code_changed: t('代码改动', 'Code edited'),
     calls_changed: t('调用次数变化', 'Call count changed'),
+    ambiguous_parent: t('直接上游身份待核对', 'Unverified parent identity'),
+    ambiguous_alignment: t('调用对应关系未确认', 'Unverified pairing'),
     parents_changed: t('上游变更', 'Parent changed'),
     node_added: t('新增节点', 'New node'),
     node_removed: t('未执行', 'Not observed'),
@@ -70,7 +97,23 @@ export function reason(s: string, t: T) {
     output_changed: t('输出漂移', 'Output drift'),
     latency_regressed: t('耗时回退', 'Slower'),
     faster: t('耗时缩短', 'Faster'),
-    CASE_MISMATCH: t('测试场景不同，请先核对两次请求是否可比。', 'Cases differ. Check comparability.'),
+    CASE_MISMATCH: t('测试场景不同，已跳过相对耗时判定。', 'Cases differ. Timing checks skipped.'),
+    CAPTURE_MODE_MISMATCH: t(
+      '采集模式不同，耗时不可比。请统一采集器、逐行跟踪和 I/O 采样设置后重跑。',
+      'Capture modes differ. Timing checks skipped. Match the collector, line tracing and I/O settings.',
+    ),
+    RUNTIME_MISMATCH: t(
+      '运行环境不同，耗时不可比。请统一 Python 版本、平台和架构后重跑。',
+      'Runtimes differ. Timing checks skipped. Match the Python version, platform and architecture.',
+    ),
+    SOURCE_INDEX_MISMATCH: t(
+      '源码索引格式不同，跳过代码改动和行命中判定。请用同一版本重新采集。',
+      'Source index formats differ. Code and line checks skipped. Recapture both runs with one version.',
+    ),
+    MEASUREMENT_MISSING: t(
+      '部分记录缺少采集环境信息，已跳过耗时判定。请用同一版本重新采集。',
+      'Missing measurement metadata on some runs. Timing checks skipped. Recapture both versions.',
+    ),
     HISTORICAL_CYCLE: t(
       '部分历史连线会形成环，请切换基准视图查看。',
       'See Base for historical edges that form cycles.',
@@ -82,13 +125,17 @@ export function reason(s: string, t: T) {
     ),
     TARGET_RUN_FAILED: t('目标运行失败。', 'Target run failed.'),
     METADATA_ONLY: t('未采集输入输出', 'I/O not captured'),
-    SAMPLED_IO: t('只记录前 8 次输入输出', 'First 8 I/O samples only'),
-    POSITIONAL_ID: t(
-      '同名步骤按开始顺序对齐，请核对顺序',
-      'Repeated name; verify chronological alignment',
+    SAMPLED_IO: t('仅保留部分调用的输入输出', 'Only the first calls were sampled'),
+    AMBIGUOUS_ALIGNMENT: t(
+      '部分同名调用无法可靠对齐，仅按时间顺序展示，不判定其 I/O、耗时及相关连线变化。请提供稳定的 tracediff.node_id。',
+      'Ambiguous calls are shown by position only. Their I/O, timings and incident edges are not scored. Supply stable tracediff.node_id attributes.',
     ),
+    POSITIONAL_ID: t('仅按开始顺序展示，未确认对应关系', 'Chronological display, not a verified match'),
     SUSPENDED: t('部分调用未结束', 'Some calls did not finish'),
     GENERATOR_OUTPUT_OMITTED: t('未记录生成器的产出值', 'Yielded values omitted'),
+    REDACTED: t('已遮盖部分字段', 'Some fields were redacted'),
+    CYCLE: t('检测到循环引用', 'Circular reference'),
+    NON_STRING_KEY: t('省略了非字符串键', 'Non-string keys omitted'),
     TRUNCATED: t('部分内容超长已截断', 'Payload truncated'),
     UNSUPPORTED_TYPE: t('有对象未能转为 JSON', 'Some values not representable in JSON'),
   }
@@ -118,6 +165,15 @@ export const dateLabel = (s: string) =>
 export function Delta({ time, plain = false }: { time: Timing; plain?: boolean }) {
   const t = useT()
   const d = time.delta_ms
+  if (time.trend === 'incomparable')
+    return (
+      <span
+        className={plain ? 'delta plain neutral' : 'delta neutral'}
+        title={t('仅供参考：', 'Raw difference: ') + signed(d) + ' ms · ' + pct(time.delta_pct)}
+      >
+        {t('不可比', 'Not comparable')}
+      </span>
+    )
   const Icon = d == null || d === 0 ? Minus : d < 0 ? ArrowDownRight : ArrowUpRight
   const txt = time.trend === 'from_zero' ? t('从零增加', 'From 0') : pct(time.delta_pct)
   return (

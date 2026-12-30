@@ -41,16 +41,19 @@ def _same_leaf(a, b) -> bool:
     return a == b
 
 
-def _edits(a, b, path=""):
+def _edits(a, b, gaps, path=""):
+    if path in gaps:
+        return
     if isinstance(a, dict) and isinstance(b, dict):
         for key in sorted(a.keys() | b.keys()):
             part = key.replace("~", "~0").replace("/", "~1")
-            yield from _edits(a.get(key, _MISSING), b.get(key, _MISSING), path + "/" + part)
+            yield from _edits(a.get(key, _MISSING), b.get(key, _MISSING), gaps, path + "/" + part)
     elif isinstance(a, list) and isinstance(b, list):
         for i in range(max(len(a), len(b))):
             yield from _edits(
                 a[i] if i < len(a) else _MISSING,
                 b[i] if i < len(b) else _MISSING,
+                gaps,
                 path + "/" + str(i),
             )
     elif a is _MISSING:
@@ -61,19 +64,79 @@ def _edits(a, b, path=""):
         yield {"op": "replace", "path": path, "before": a, "after": b}
 
 
-def diff_io(base: dict | None, target: dict | None, ignore: list[str]) -> dict:
+def _execution_scope(node):
+    # A class/module frame has no business arguments or return. Older
+    # profiler records did not have a scope; never infer this from an SDK ID.
+    p = node.get("profile")
+    return p is not None and (
+        p.get("scope") in ("module", "class")
+        or ("scope" not in p and node["node_id"] == p["file"] + "::<module>")
+    )
+
+
+def _gaps(node, field, multi, prefix):
+    if "capture_gaps" not in node:
+        # Old records shared warnings across inputs, outputs, tags and errors.
+        # A marker string alone is not evidence that a capture was truncated.
+        if {"TRUNCATED", "UNSUPPORTED_TYPE", "NON_STRING_KEY", "CYCLE", "REDACTED"}.intersection(
+            node.get("capture_warnings", ())
+        ):
+            return {""}
+        return set()
+    paths = node["capture_gaps"].get(field, ())
+    if multi and node.get("profile", {}).get("io_count") == 1:
+        return {"/0" + p for p in paths}
+    if multi and prefix:
+        return {
+            p
+            for p in paths
+            if not p or not isinstance(node[field], list) or int(p.split("/", 2)[1]) < prefix
+        }
+    return set(paths)
+
+
+def diff_io(base: dict | None, target: dict | None, ignore: list[str], *, aligned=True) -> dict:
     ignored = set()
     filters = [p.split("/") for p in ignore]
-    comparable = bool(base and target) and not any(
-        "METADATA_ONLY" in row.get("capture_warnings", []) for row in (base, target)
+    captured = (
+        aligned
+        and bool(base and target)
+        and not any(
+            _execution_scope(row) or "METADATA_ONLY" in row.get("capture_warnings", [])
+            for row in (base, target)
+        )
     )
-    result = {"comparable": comparable}
-    multi = comparable and any(n.get("profile", {}).get("io_count", 0) > 1 for n in (base, target))
+    # A generator yield or unfinished frame has no observed return. Its
+    # placeholder null is not a business value; its arguments remain useful.
+    missing_return = captured and any(
+        {"GENERATOR_OUTPUT_OMITTED", "SUSPENDED"}.intersection(n.get("capture_warnings", ()))
+        for n in (base, target)
+    )
+    returned = captured and not missing_return and base["status"] == target["status"] == "ok"
+    result = {}
+    multi = captured and any(n.get("profile", {}).get("io_count", 0) > 1 for n in (base, target))
+    # A missing tail beyond the recorded sample budget is not a removal.
+    # Keep the original captures for inspection; score their shared prefix only.
+    if captured and any("SAMPLED_IO" in n.get("capture_warnings", ()) for n in (base, target)):
+        # A complete side with fewer calls has a real end, not a sample cut.
+        counts = [
+            n.get("profile", {}).get("io_count", 0)
+            for n in (base, target)
+            if "SAMPLED_IO" in n.get("capture_warnings", ())
+        ]
+        if min(counts) > 0:
+            result["sample_prefix"] = min(counts)
     for field in ("input", "output"):
         ops = []
-        paired = comparable
-        if field == "output" and paired:
-            paired = base["status"] == target["status"] == "ok"
+        paired = returned if field == "output" else captured
+        gaps = set()
+        if paired:
+            for row in (base, target):
+                gaps.update(_gaps(row, field, multi, result.get("sample_prefix")))
+        # A complete sibling can prove a difference, but it can't prove equality
+        # of an incomplete payload. Never infer an output from an input gap.
+        result["comparable" if field == "input" else "output_comparable"] = paired and not gaps
+        result[field + "_incomplete"] = bool(gaps) or (field == "output" and missing_return)
         result[field + "_truncated"] = False
         if paired:
             left, right = base[field], target[field]
@@ -82,7 +145,9 @@ def diff_io(base: dict | None, target: dict | None, ignore: list[str]) -> dict:
                     left = [left]
                 if target.get("profile", {}).get("io_count") == 1:
                     right = [right]
-            for op in _edits(left, right):
+                if "sample_prefix" in result and isinstance(left, list) and isinstance(right, list):
+                    left, right = left[: result["sample_prefix"]], right[: result["sample_prefix"]]
+            for op in _edits(left, right, gaps):
                 path = "/" + field + op["path"]
                 parts = path.split("/")
                 if any(

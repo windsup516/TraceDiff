@@ -1,3 +1,4 @@
+import { missedLines } from './evidence'
 import type { Config, Preview, Report } from './types'
 
 export async function request<T>(url: string, signal?: AbortSignal, body?: Preview): Promise<T> {
@@ -54,7 +55,12 @@ export function markdown(diff: Report) {
     n.target?.latency_ms ?? '—',
     n.latency.delta_ms ?? '—',
     n.latency.delta_pct == null ? '—' : Number(n.latency.delta_pct.toFixed(3)) + '%',
-    n.reasons.join(', '),
+    [
+      ...n.reasons,
+      ...(n.alignment ? ['match: ' + n.alignment.method] : []),
+      ...(n.io_diff.input_incomplete ? ['incomplete input'] : []),
+      ...(n.io_diff.output_incomplete ? ['incomplete output'] : []),
+    ].join(', '),
     ...(hasProfile
       ? ['calls', 'self_ms'].map((key) =>
           [n.base, n.target].map((raw) => raw?.profile?.[key as 'calls' | 'self_ms'] ?? '—').join(' / '),
@@ -73,6 +79,12 @@ export function markdown(diff: Report) {
     'Threshold: > ' + diff.config.threshold_pct + '% and > ' + diff.config.min_delta_ms + ' ms',
     'Warnings: ' +
       (diff.warnings.join(', ') || 'none') +
+      (diff.timing_check.status === 'incomparable'
+        ? ' · relative timing skipped (raw deltas only)'
+        : diff.timing_check.status === 'unverified'
+          ? ' · timing environment unverified'
+          : '') +
+      (s.ambiguous ? ' · position-only calls: I/O, timing and incident edges not scored' : '') +
       ' · ' +
       diff.config.ignore.length +
       ' ignore rules',
@@ -95,11 +107,15 @@ export function markdown(diff: Report) {
                 ? 'removed'
                 : !c.executed_after
                   ? 'not called'
-                  : c.after_lines.length && c.hit_after?.length === 0
-                    ? 'no line hit'
-                    : c.hit_after?.length
-                      ? c.hit_after.length + '/' + c.after_lines.length + ' lines hit'
-                      : 'called') +
+                  : c.after_lines.length &&
+                      !missedLines(c).length &&
+                      (c.hit_after === null || c.unknown_after?.length)
+                    ? 'line evidence incomplete'
+                    : c.after_lines.length && c.hit_after?.length === 0
+                      ? 'no line hit'
+                      : c.hit_after?.length
+                        ? c.hit_after.length + '/' + c.after_lines.length + ' lines hit'
+                        : 'called') +
               ' |',
           ),
           '',

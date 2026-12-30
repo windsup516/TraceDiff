@@ -1,6 +1,6 @@
 export type Lang = 'zh' | 'en'
 export type T = (zh: string, en: string) => string
-export type Status = 'unchanged' | 'changed' | 'added' | 'removed' | 'error'
+export type Status = 'unchanged' | 'changed' | 'added' | 'removed' | 'error' | 'unresolved'
 export type Side = 'base' | 'target'
 export type Field = 'input' | 'output'
 export type View = 'merged' | Side
@@ -11,6 +11,8 @@ export interface WatchState {
   busy: boolean
   exit_code: number | null
 }
+export type Scope = 'module' | 'class' | 'function'
+export type Binding = [number, 'definition' | 'decorator', string]
 export interface Profile {
   file: string
   line: number
@@ -25,7 +27,10 @@ export interface Profile {
   io_count: number
   intervals: [number, number][]
   line_metrics: [number, number, number][]
+  hit_lines?: number[]
+  unobservable_lines?: number[]
   callers: Record<string, number>
+  scope?: Scope
 }
 export interface SourceSymbol {
   id: string
@@ -35,6 +40,8 @@ export interface SourceSymbol {
   end_line: number
   hash: string
   lines: [number, string, string?][]
+  scope?: Scope
+  bindings?: Binding[]
 }
 export interface CodeEdit {
   node_id: string
@@ -49,9 +56,30 @@ export interface CodeEdit {
   after_lines: number[]
   before_text: string[]
   after_text: string[]
+  bindings_before?: Binding[]
+  bindings_after?: Binding[]
+  unknown_before?: number[]
+  unknown_after?: number[]
 }
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+export type Measurement = {
+  collector: 'settrace' | 'sdk' | 'settrace+monitoring'
+  lines: boolean
+  io: boolean
+  max_chars?: number
+  io_limit?: number
+  python?: string
+  platform?: string
+  implementation?: string
+  machine?: string
+}
+export interface TimingCheck {
+  status: 'matched' | 'incomparable' | 'unverified'
+  differences: string[]
+}
 export interface Meta {
+  origin?: string
+  measurement?: Measurement
   version: string
   run_id: string
   case_id: string
@@ -84,6 +112,7 @@ export interface RawNode {
   tags?: Record<string, Json>
   error: null | { type: string; message: string; stack: string }
   capture_warnings?: string[]
+  capture_gaps?: { input?: string[]; output?: string[] }
 }
 export interface Op {
   op: 'add' | 'remove' | 'replace'
@@ -103,6 +132,11 @@ export interface Timing {
   regressed: boolean
 }
 export interface Item {
+  alignment?: {
+    method: 'input' | 'parent' | 'parent_input' | 'position'
+    base_node_id: string
+    target_node_id: string
+  }
   node_id: string
   name: string
   status: Status
@@ -113,6 +147,10 @@ export interface Item {
   latency: Timing
   io_diff: {
     comparable: boolean
+    output_comparable: boolean
+    input_incomplete: boolean
+    output_incomplete: boolean
+    sample_prefix?: number
     input_changed: boolean
     output_changed: boolean
     input_ops: Op[]
@@ -124,6 +162,7 @@ export interface Item {
   topology: { parents_before: string[]; parents_after: string[] }
 }
 export interface EdgeData {
+  scored?: boolean
   source: string
   target: string
   status: 'added' | 'removed' | 'unchanged'
@@ -135,6 +174,8 @@ export interface Config {
   ignore: string[]
 }
 export interface Summary extends Timing, Record<Status, number> {
+  ambiguous: number
+  unscored_edges: number
   code_changes: number
   total_base_ms: number
   total_target_ms: number
@@ -145,6 +186,7 @@ export interface Summary extends Timing, Record<Status, number> {
   edges_removed: number
 }
 export interface Report {
+  timing_check: TimingCheck
   code_changes: CodeEdit[]
   diagnostics: {
     errors: string[]
@@ -173,9 +215,11 @@ export interface Metric {
   target: Stats
   p50: Timing
   p95: Timing
-  signal: 'stable' | 'insufficient' | 'watch' | 'regression' | 'added' | 'removed'
+  signal: 'stable' | 'insufficient' | 'watch' | 'regression' | 'added' | 'removed' | 'incomparable'
 }
 export interface Trend {
+  timing_check: TimingCheck
+  warnings: string[]
   overall: Metric
   nodes: Metric[]
   min_samples: number

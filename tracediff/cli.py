@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 from . import TraceError, __version__, compare, load_run, trends
+from .engine.measurement import DEFAULT_IO_LIMIT, MAX_IO_LIMIT
+from .impact import impact
 from .report import gate, report
 from .storage.repository import Catalog
 from .suite import DEFAULT_SUITE_GATE, format_suite, suite
@@ -56,7 +58,8 @@ def parser():
             "--format",
             choices=["text", "json"]
             + ([] if cmd == "list" else ["markdown"])
-            + (["web"] if cmd == "otel" else []),
+            + (["web"] if cmd == "otel" else [])
+            + (["impact"] if cmd in {"otel", "diff"} else []),
             default="web" if cmd == "otel" else "text",
         )
         if cmd == "list":
@@ -84,9 +87,9 @@ def parser():
             help="Comma-separated: "
             + ("missing,new," if cmd == "suite" else "")
             + (
-                "regression,watch,insufficient,error"
+                "regression,watch,insufficient,error,incomparable,skipped"
                 if cmd == "trends"
-                else "error,latency,total,input,output,code,uncovered,removed,topology,warning"
+                else "error,latency,total,input,output,code,uncovered,removed,topology,warning,incomparable,ambiguous,skipped"
             ),
         )
         if cmd == "trends":
@@ -116,14 +119,26 @@ def parser():
         p.add_argument(
             "--io",
             action="store_true",
-            help="Opt in to recording up to 8 input/output samples per function",
+            help=f"Record input/output samples per function (default: first {DEFAULT_IO_LIMIT})",
+        )
+        p.add_argument(
+            "--io-limit",
+            type=int,
+            metavar="N",
+            help=f"With --io, retain the first N calls per function (1-{MAX_IO_LIMIT})",
         )
         p.add_argument(
             "--source",
             action="store_true",
             help="Store local source snippets in traces; private projects only",
         )
-        p.add_argument(
+        detail = p.add_mutually_exclusive_group()
+        detail.add_argument(
+            "--hits",
+            action="store_true",
+            help="Record which lines ran, without hit counts or line timings (Python 3.12+)",
+        )
+        detail.add_argument(
             "--lines", action="store_true", help="Measure per-line self time (higher overhead)"
         )
         if cmd == "watch":
@@ -137,6 +152,12 @@ def parser():
 
 
 def _run(args):
+    if (
+        args.cmd in ("run", "watch")
+        and args.io_limit is not None
+        and (not args.io or not 1 <= args.io_limit <= MAX_IO_LIMIT)
+    ):
+        raise TraceError("INVALID_IO_LIMIT", f"Use --io with --io-limit 1..{MAX_IO_LIMIT}")
     if args.cmd in ("serve", "demo"):
         from .server import serve
 
@@ -177,7 +198,7 @@ def _run(args):
             ):
                 raise TraceError(
                     "INVALID_FORMAT",
-                    "Use --format text, json or markdown for CLI rules. The dashboard has its own controls.",
+                    "Use --format text, json, impact or markdown for CLI rules. The dashboard has its own controls.",
                 )
             from .server import serve
 
@@ -239,7 +260,11 @@ def _run(args):
             **config,
         )
     result["gate"] = gate(result, args.fail_on, getattr(args, "max_total_ms", None))
-    if args.format == "json":
+    if args.format == "impact":
+        print(
+            json.dumps(impact(result), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        )
+    elif args.format == "json":
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(report(result, args.format == "markdown"))

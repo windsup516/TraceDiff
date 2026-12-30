@@ -113,3 +113,20 @@ def test_cli_demo_and_trends(capsys):
         == 1
     )
     assert json.loads(capsys.readouterr().out)["gate"]["failed"] == ["regression"]
+
+
+def test_preview_preserves_raw_timing_without_a_spurious_slowdown(server, run, node):
+    stamp = {"collector": "settrace", "lines": False, "io": True}
+    a = run(node("run", None), duration_ms=100, measurement=stamp)
+    b = run(
+        node("run", None, latency_ms=900), duration_ms=900, measurement={**stamp, "lines": True}
+    )
+    result = fetch(
+        server,
+        "/api/preview",
+        data=json.dumps({"base": dump_run(a), "target": dump_run(b)}).encode(),
+        headers={"Content-Type": "application/json", "Origin": server},
+    )
+    assert result["summary"]["trend"] == "incomparable"
+    assert result["summary"]["delta_pct"] == 800
+    assert result["warnings"] == ["CAPTURE_MODE_MISMATCH"]

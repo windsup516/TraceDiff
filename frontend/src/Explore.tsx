@@ -140,11 +140,13 @@ export function Explore({ diff, filter, change, choose }: Props) {
           >
             <option value="all">{t('全部状态', 'All states')}</option>
             <option value="affected">{t('非一致节点', 'All changes')}</option>
-            {statuses.map((s) => (
-              <option key={s} value={s}>
-                {stateLabel(s, t)}
-              </option>
-            ))}
+            {statuses
+              .filter((s) => s !== 'unresolved' || diff.summary.unresolved)
+              .map((s) => (
+                <option key={s} value={s}>
+                  {stateLabel(s, t)}
+                </option>
+              ))}
             <option value="regressions">{t('耗时回退', 'Slower')}</option>
             <option value="drifts">{t('输出漂移', 'Output drift')}</option>
           </select>
@@ -318,6 +320,7 @@ export function Trends({ diff, demo }: { diff: Report; demo: boolean }) {
     return () => controller.abort()
   }, [diff, limit, mismatch])
   const label = {
+    incomparable: t('耗时不可比', 'Not comparable'),
     stable: t('未超阈值', 'Within limits'),
     insufficient: t('样本不足', 'Small sample'),
     regression: t('持续回退', 'Regression'),
@@ -358,6 +361,9 @@ export function Trends({ diff, demo }: { diff: Report; demo: boolean }) {
         <div className="empty">{t('正在计算…', 'Calculating…')}</div>
       ) : (
         <>
+          {data.warnings.length > 0 && (
+            <p className="notice warning">{data.warnings.map((w) => reason(w, t)).join(' ')}</p>
+          )}
           <p className="trend-note">
             {demo
               ? a.case_id === 'electricity'

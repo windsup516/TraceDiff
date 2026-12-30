@@ -1,3 +1,4 @@
+import { version } from '../package.json'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -26,7 +27,7 @@ import {
   SummaryBar,
   type Filter,
 } from './Controls'
-import { IconButton, Locale, reason, translate } from './core'
+import { IconButton, Locale, measurementLabel, reason, translate } from './core'
 import { Explore, matches, Trends } from './Explore'
 import { SourcePanel } from './Profile'
 import Topology from './Topology'
@@ -262,7 +263,17 @@ export default function App() {
             </button>
             <button
               aria-pressed={page === 'trends'}
-              disabled={!report || imported}
+              disabled={
+                !report ||
+                imported ||
+                report.base_run.origin === 'otlp' ||
+                report.target_run.origin === 'otlp'
+              }
+              title={
+                report?.base_run.origin === 'otlp' || report?.target_run.origin === 'otlp'
+                  ? t('导入的是一对调用链，不能作为重复测量。', 'A pair of OTLP traces is not a cohort.')
+                  : undefined
+              }
               onClick={() => navigate('trends')}
             >
               <ChartNoAxesCombined size={17} />
@@ -449,10 +460,19 @@ export default function App() {
         )}
         {report && !err ? (
           <>
-            {report.warnings.length > 0 && (
+            {page === 'diff' && report.warnings.length > 0 && (
               <div className="notice warning">
                 <AlertTriangle size={16} />
-                <span>{report.warnings.map((w) => reason(w, t)).join(' ')}</span>
+                <span>
+                  {report.warnings.map((w) => reason(w, t)).join(' ')}
+                  {report.timing_check.status === 'incomparable' &&
+                    (report.base_run.measurement || report.target_run.measurement) &&
+                    report.timing_check.differences.join() !== 'case_id' && (
+                      <code className="capture-pair">
+                        {measurementLabel(report.base_run, t)} → {measurementLabel(report.target_run, t)}
+                      </code>
+                    )}
+                </span>
               </div>
             )}
             {page === 'diff' ? (
@@ -483,7 +503,7 @@ export default function App() {
                   'Run your own Python script with watch or open two JSONL files.',
                 )}
               </p>
-              <code>python3 -m tracediff watch --lines main.py</code>
+              <code>python3 -m tracediff watch main.py</code>
               <div className="flex items-center gap-3">
                 <button className="btn" onClick={refresh}>
                   <RefreshCw size={15} />
@@ -505,7 +525,7 @@ export default function App() {
             target="_blank"
             rel="noreferrer"
           >
-            GitHub · v0.2.0
+            GitHub · v{version}
           </a>
         </footer>
       </main>

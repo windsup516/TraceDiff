@@ -67,6 +67,7 @@ function NodeCard({ data: { item: n, view, vertical, muted } }: NodeProps<TraceN
   const Icon = profiled ? demoIcons.get(n.node_id) || FunctionSquare : nodeIcon(n.node_id)
   const parents = view === 'base' ? n.topology.parents_before : n.topology.parents_after
   let state: Status = n.status
+  const unscored = n.latency.trend === 'incomparable'
   if (view !== 'merged') state = n[view]?.status === 'error' ? 'error' : 'unchanged'
   const msg = n.latency.regressed
     ? n.latency.delta_pct == null
@@ -78,11 +79,15 @@ function NodeCard({ data: { item: n, view, vertical, muted } }: NodeProps<TraceN
         ? t('输入变化', 'Input diff')
         : n.status === 'error'
           ? n.target?.error?.type
-          : n.status === 'changed'
-            ? reason(n.reasons[0], t)
-            : n.status === 'unchanged'
-              ? pct(n.latency.delta_pct)
-              : null
+          : n.status === 'unresolved'
+            ? t('待核对', 'Unverified')
+            : n.status === 'changed'
+              ? reason(n.reasons[0], t)
+              : n.status === 'unchanged'
+                ? unscored
+                  ? t('不可比', 'N/A')
+                  : pct(n.latency.delta_pct)
+                : null
   const title = displayName(n, t)
   const calls = (view === 'merged' ? n.target || n.base : n[view])?.profile?.calls
   return (
@@ -122,7 +127,13 @@ function NodeCard({ data: { item: n, view, vertical, muted } }: NodeProps<TraceN
               <strong>{num(n.target?.latency_ms)}</strong>
               <small>ms</small>
             </div>
-            {profiled && n.latency.delta_pct != null && state !== 'error' ? (
+            {profiled &&
+            !unscored &&
+            !n.io_diff.output_changed &&
+            !n.io_diff.input_changed &&
+            state !== 'unresolved' &&
+            n.latency.delta_pct != null &&
+            state !== 'error' ? (
               <span className={'node-note ' + (n.latency.delta_ms! < 0 ? 'faster' : '')}>
                 {pct(n.latency.delta_pct)}
               </span>
@@ -188,17 +199,32 @@ function layout(
   const graph = new dagre.graphlib.Graph()
   graph.setGraph({
     rankdir: vertical ? 'TB' : 'LR',
-    nodesep: profiled ? 24 : 52,
+    nodesep: profiled || diff.summary.unscored_edges ? 24 : 52,
     ranksep: vertical ? 48 : profiled ? 141 : gap,
     ranker: 'longest-path',
   })
   graph.setDefaultEdgeLabel(() => ({}))
-  for (const id of ids.values()) graph.setNode(id, { width, height })
+  const linked = new Set(links.flatMap((e) => [e.source, e.target]))
+  const isolated = rows.filter((n) => !linked.has(n.node_id))
+  for (const [key, id] of ids) if (linked.has(key)) graph.setNode(id, { width, height })
   for (const e of links) graph.setEdge(ids.get(e.source)!, ids.get(e.target)!)
-  dagre.layout(graph)
+  if (linked.size) dagre.layout(graph)
+  // Keep disconnected roots readable. Dagre stacks them in one long rank,
+  // shrinking every other node even when most of the viewport is empty.
+  const free = new Map<string, { x: number; y: number }>()
+  const w = graph.graph().width || 0,
+    h = graph.graph().height || 0
+  const columns = vertical ? Math.min(isolated.length, 2) : Math.min(isolated.length, profiled ? 4 : 5)
+  const span = columns * (width + 26) - 26
+  isolated.forEach((n, i) =>
+    free.set(n.node_id, {
+      x: (w - span) / 2 + width / 2 + (i % columns) * (width + 26),
+      y: h + (linked.size ? 38 : 0) + height / 2 + Math.floor(i / columns) * (height + 24),
+    }),
+  )
   const nodes: TraceNode[] = rows.map((n) => {
     const id = ids.get(n.node_id)!
-    const { x, y } = graph.node(id)
+    const { x, y } = free.get(n.node_id) ?? graph.node(id)
     return {
       id,
       type: 'trace',
@@ -216,7 +242,7 @@ function layout(
   const edges: TraceEdge[] = links.map((e, i) => {
     const dest = index.get(e.target)!
     const bad = view === 'merged' ? dest.status === 'error' : dest[view]?.status === 'error'
-    const state = view === 'merged' ? e.status : 'unchanged'
+    const state = view === 'merged' ? (e.scored === false ? 'uncertain' : e.status) : 'unchanged'
     const color = bad
       ? '#f26975'
       : state === 'added'
@@ -241,7 +267,7 @@ function layout(
       style: {
         stroke: color,
         strokeWidth: 1.7,
-        strokeDasharray: state === 'removed' ? '5 5' : undefined,
+        strokeDasharray: state === 'uncertain' ? '2 4' : state === 'removed' ? '5 5' : undefined,
       },
       markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13, color },
     }
@@ -603,6 +629,12 @@ function Canvas({ diff, choose, focus, light }: Props) {
                   <i className="old-line" />
                   {t('移除连线', 'Removed')}
                 </span>
+                {diff.summary.unscored_edges > 0 && (
+                  <span>
+                    <i className="uncertain-line" />
+                    {t('待核对', 'Unscored')}
+                  </span>
+                )}
               </>
             )}
           </div>

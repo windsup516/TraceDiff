@@ -12,6 +12,7 @@ from pathlib import Path
 from ..engine import TraceError
 from ..server import build_server
 from ..storage.writer import trace_dir
+from .hits import require_monitoring
 from .runner import case_id
 from .sources import SourceIndex, file_stamp
 
@@ -24,13 +25,17 @@ def command(args, case, directory):
         cmd.extend(["--root", args.root])
     if args.label:
         cmd.extend(["--label", args.label])
-    for flag in ("source", "io", "lines"):
+    if args.io_limit is not None:
+        cmd.extend(["--io-limit", str(args.io_limit)])
+    for flag in ("source", "io", "lines", "hits"):
         if getattr(args, flag):
             cmd.append("--" + flag)
     return [*cmd, args.script, *args.arguments]
 
 
 def watch(args):
+    if args.hits:
+        require_monitoring()
     index = SourceIndex(args.script, args.root)
     case = case_id(args, index)
     directory = trace_dir(args.dir).resolve()

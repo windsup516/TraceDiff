@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracediff"
-version = "0.2.0"
+version = "0.3.0"
 description = "Compare Python computations, backend calls and AI agents: code, I/O, topology and step timings."
 readme = "README.md"
 license = "MIT"

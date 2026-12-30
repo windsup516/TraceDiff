@@ -6,6 +6,7 @@ import inspect
 from contextvars import ContextVar
 from functools import wraps
 
+from .arguments import business_args
 from .context import AUTO, node_context
 
 # One task-local stack for every dynamically created scope. Contexts hold strong
@@ -43,18 +44,24 @@ class trace_node:
         return stack[-1].__exit__(*exc)
 
     def __call__(self, fn):
+        if isinstance(fn, (staticmethod, classmethod)):
+            return type(fn)(self(fn.__func__))
         if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
             raise TypeError(
                 "Use with trace_node(...) around the iteration, not the generator factory"
             )
         sig = inspect.signature(fn)
+        # bind() follows functools.wraps. Check the same underlying function
+        # rather than the shim's (*args, **kwargs) code object.
+        original = inspect.unwrap(fn) if inspect.isfunction(fn) else None
+        code = original.__code__ if inspect.isfunction(original) else None
 
         def inputs(args, kwargs):
             # Let the original callable, not the instrumentation, raise signature errors.
             try:
                 bound = sig.bind(*args, **kwargs)
                 bound.apply_defaults()
-                return {k: v for k, v in bound.arguments.items() if k not in ("self", "cls")}
+                return business_args(bound.arguments, code)
             except TypeError:
                 return None
 

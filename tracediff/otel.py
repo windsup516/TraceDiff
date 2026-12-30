@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .engine import TraceError, validate_run
+from .engine.otel_alignment import spare_id
 from .engine.validation import MAX_NODES
 from .sdk.serializer import Snapshot
 from .storage.reader import MAX_BYTES, parse_record
@@ -133,19 +134,23 @@ def read_otel(path, label, case, *, with_io=False):
         _invalid()
     # Stable file order breaks ties; trace IDs never participate in cross-run alignment.
     spans.sort(key=lambda s: s["start"])
-    counts = Counter(s["key"] for s in spans)
-    seen = Counter()
+    explicit = [s["key"] for s in spans if s["explicit"]]
+    seen = set(explicit)
+    if len(seen) != len(explicit):
+        raise TraceError("DUPLICATE_NODE_ID")
+    counts = Counter(s["key"] for s in spans if not s["explicit"])
+    reserved = seen | counts.keys()
+    suffixes = Counter()
     keys = {}
     for s in spans:
         key = s["key"]
         if s["id"] in keys:
             _invalid("Duplicate spanId")
-        if counts[key] > 1:
-            if s["explicit"]:
-                raise TraceError("DUPLICATE_NODE_ID")
-            seen[key] += 1
-            if seen[key] > 1:
-                key += f"#{seen[key]}"
+        if not s["explicit"]:
+            if key in seen:
+                key = spare_id(key, reserved, suffixes)
+            else:
+                seen.add(key)
         keys[s["id"]] = key
     first = spans[0]["start"]
     last = max(s["end"] for s in spans)
@@ -157,7 +162,7 @@ def read_otel(path, label, case, *, with_io=False):
         if parent and parent not in keys:
             _invalid("Incomplete trace: parent span is missing")
         warnings = []
-        if counts[s["key"]] > 1:
+        if not s["explicit"] and counts[s["key"]] > 1:
             warnings.append("POSITIONAL_ID")
         error = (
             {"type": "SpanError", "message": "[omitted]", "stack": "[omitted]"}
@@ -165,11 +170,15 @@ def read_otel(path, label, case, *, with_io=False):
             else None
         )
         inp = out = None
+        gaps = {}
         if with_io and "tracediff.input" in attrs and ("tracediff.output" in attrs or error):
             snapshot = Snapshot("full", (), 65536)
-            inp = snapshot.take(_payload(attrs["tracediff.input"]))
+            inp = snapshot.take(_payload(attrs["tracediff.input"]), "input")
             if not error:
-                out = snapshot.take(_payload(attrs["tracediff.output"]))
+                out = snapshot.take(_payload(attrs["tracediff.output"]), "output")
+            if snapshot.known:
+                inp = snapshot.scrub(inp, "input")
+            gaps = snapshot.gaps
             warnings.extend(sorted(snapshot.warnings))
         else:
             warnings.append("METADATA_ONLY")
@@ -186,6 +195,12 @@ def read_otel(path, label, case, *, with_io=False):
             "status": "error" if error else "ok",
             "error": error,
         }
+        if not s["explicit"]:
+            node["otel_key"] = s["key"]
+            if "input" in gaps:
+                node["otel_input_incomplete"] = True
+        if gaps:
+            node["capture_gaps"] = gaps
         if warnings:
             node["capture_warnings"] = warnings
         nodes.append(node)
@@ -194,6 +209,7 @@ def read_otel(path, label, case, *, with_io=False):
     meta = {
         **identity,
         "type": "run_end",
+        "origin": "otlp",
         "started_at": start.isoformat(timespec="microseconds").replace("+00:00", "Z"),
         "node_count": len(nodes),
         "duration_ms": _us(last - first) / 1000,

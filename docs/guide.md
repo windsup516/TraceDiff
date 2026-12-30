@@ -10,7 +10,7 @@ Python 3.10+ · No mandatory runtime dependencies · JSONL schema v1
 Use the same Python environment, input data, working directory and flags before and after a change. The Python process must already be able to run your project. TraceDiff does not install that project's dependencies. A bare `python3 -m tracediff` opens existing records, or the bundled demo if none are present. The HTML viewer shows traces; it does **not** run code.
 
 ```bash
-# From this repository. With the portable build replace "-m tracediff" with "TraceDiff-0.2.0.pyz".
+# From this repository. With the portable build replace "-m tracediff" with "TraceDiff-0.3.0.pyz".
 python3 -m tracediff run --lines examples/energy.py
 python3 -m tracediff watch --lines --source --io examples/energy.py
 ```
@@ -21,9 +21,11 @@ Use one of these commands in a clean directory or set a separate `--dir` for eac
 |---|---|
 | `run` | Execute once. The script keeps its stdout; the timing table and differences from the previous case go to stderr. A script's nonzero exit status is not a failed comparison policy. |
 | `watch` | Execute immediately, then repeat in a new process on a settled save. The loopback dashboard follows the last two records of this case, even if their labels match. Click **Pause updates** to inspect history. Ctrl+C stops the watcher. |
-| `--lines` | Enable Python line events, hit counts and accumulated self time. Function profiles work without it. |
+| `--hits` | Python 3.12+ with `sys.monitoring`: record line presence only, including missed edits. Still records function times. No line counters, no line costs. Mutually exclusive with `--lines`. |
+| `--lines` | Enable Python line events, hit counts and accumulated self time. High overhead in tight loops. Function profiles work without it. |
 | `--source` | Include project source snippets (up to 500 characters per indexed line), including uncalled functions. Otherwise store relative paths, names, line numbers and fingerprints only. |
-| `--io` | Record up to 8 argument/return pairs per function, in entry order. Omits `self` and `cls`; bounded JSON snapshots, not process stdout or generator yields. Enables exception details in the trace. |
+| `--io-limit N` | With explicit `--io` on `run` and `watch` only: 1–128 calls per function. Use the same budget on both sides. Higher limits can increase overhead, record size and sensitive data exposure. |
+| `--io` | Record the first 8 argument/return pairs per function by default, in entry order. Omits verified `self`/`cls` method receivers only; bounded JSON snapshots, not process stdout or generator yields. Enables exception details in the trace. |
 | `--root` | Project root for discovering local imports. Defaults to script directory; must contain the script. Static scan: at most 512 local files and 8 MiB of source. |
 | `--label`, `--case` | Version defaults to a code fingerprint. Case defaults to relative entry path plus argument fingerprint, if any. Set explicit labels for matching releases or cases. Never put private data into labels. |
 | `--dir` | Record directory, then `TRACEDIFF_DIR`, then `.tracediff/traces` under the starting working directory. This is where `serve`, `list`, `suite` and `trends` look. |
@@ -31,16 +33,26 @@ Use one of these commands in a clean directory or set a separate `--dir` for eac
 
 **Only watch repeatable entry points.** The program runs with your normal permissions, including network calls and writes. Review its side effects first. Pausing the view does not stop reruns. The watcher polls file metadata and debounces saves. It does not watch arbitrary data files, environment changes, dynamically loaded modules or new, undiscovered files. A syntactically invalid entry is rejected; a bad save during an active session keeps the last valid records until you fix it.
 
+### Choose a measurement / 如何选采集模式
+
+只比较函数耗时：两边都不加逐行选项。只想知道 AI 改的行是否执行过：两边用 `--hits`，保留函数耗时和命中行号。需要逐行次数和计时：两边用 `--lines`。普通采集与逐行采集不可直接比较速度。不要把整段代码只走到一行当成所有分支都覆盖了。
+
+`--hits` needs an interpreter with local monitoring events. It uses a free general-purpose tool slot (3 or 4); it never takes over another tool. A missing API or a busy slot returns a data/usage error instead of silently changing modes. On 3.10–3.11 use `--lines` for line observations, or omit both flags for a lighter function profile. [Reproduce the loop benchmark](verification.md#profile-cost).
+
+**Sampling is a prefix, not random coverage.** With `--io` on a 12-call function, a change only on call 9 is outside the default budget. Try `python3 -m tracediff run --io --io-limit 12 jobs/load.py` on both versions or isolate that input. A sampled node has `SAMPLED_IO`; `io_diff.sample_prefix` is the smallest cutoff among truncated sides. The diff scores calls through that position only. Actual call counts still matter: 7 complete calls versus the first 8 of 12 yields one observed addition, not five. The raw records remain visible. Omitted generator results and unfinished return values are not JSON nulls: `output_comparable=false` skips that node’s output comparison, not its recorded arguments.
+
+每个函数按进入顺序取前 N 次，不是随机采样。两边都加 `--io --io-limit 12` 可以核对第 9 次；看板中 `8/12` 表示 12 次里只记录了前 8 次的 I/O。看不到的尾部不参与输出判定。增加上限前先确认数据可保存，优先单独复现异常输入。
+
 **How to read the results:**
 
 - Start with the edited functions. Red and green source lines show the old and new line numbers, hit counts, and measured line self time. The function row shows the whole function's latency difference, not the isolated effect of that line. Multiple simultaneous edits, inputs, hardware, randomness and scheduling can confound a comparison.
 - **Self** excludes tracked nested functions. **Inclusive** counts the function's active time including children, without repeated nesting of the same recursive function. **Mean** and **slowest** include nested calls per invocation; recursive calls overlap. **Wall** is a separate elapsed measurement around script execution including the effects of tracing. Time in uninstrumented libraries, native code and waits can appear in the calling line's self time. This is not CPU time.
-- TraceDiff observes the main thread, local modules and named Python functions in the static import closure. Other processes/threads, native kernels, lambdas, dynamically generated code and nested library internals do not receive separate nodes. Async and generator resumptions are not new calls; suspended intervals are excluded from the function's active time. An async runtime's logical task relationships need not match the observed stack. Use explicit SDK spans for request wall time.
-- **Not run** means no observed execution for that function. **Not hit** means no Python line event on that line. Decorators, definitions, continuations and multiline expressions may generate events elsewhere. This is an investigation aid, not proof of branch coverage. **No measurement** is not a zero. Sub-microsecond observations may round to zero.
+- TraceDiff observes the main thread, local modules, class bodies and named Python functions in the static import closure. Other processes/threads, native kernels, lambdas, dynamically generated code and nested library internals do not receive separate nodes. Async and generator resumptions are not new calls; suspended intervals are excluded from the function's active time. An async runtime's logical task relationships need not match the observed stack. Use explicit SDK spans for request wall time.
+- **Not run** means no observed execution for that function. **Not hit** means no Python line event on that line. Definitions, defaults and decorators are observed in their enclosing frame; class bodies have their own frame. A hit there does not prove the function body ran. Folded or continuation lines without a separate bytecode location are unknown, not missed. This is an investigation aid, not proof of branch coverage. **No measurement** is not a zero. Sub-microsecond observations may round to zero.
 - Drill down from an altered return value to **Direct callers**. Consecutive calls are compared by ordinal, not by business key. The first 128 per-call durations and first 128 outer active intervals are retained independently. If the order changes, compare inputs or use explicit IDs. Use the same capture flags in both versions.
 - For stable measurements, repeat representative cases on comparable hosts, compare P50 and P95, then confirm optimizations outside the profiler. Do not run another debugger, coverage tool or profiler that replaces the same Python trace hook.
 
-中文速查：先固定输入和环境，选择一个能反复执行的测试入口。默认只有计时和指纹；要确认实际返回值，加 `--io`，要看源码，加 `--source`。代码行的数字是本行累计自身耗时，不是改动对全系统的因果贡献。「未执行」可能是测试没覆盖；「无行事件」也可能来自多行表达式，需查看上下文。第三方库、其他线程和 GPU 内部不会自动展开。
+中文速查：先固定输入和环境，选择一个能反复执行的测试入口。默认只有计时和指纹；要确认实际返回值，加 `--io`，要看源码，加 `--source`。代码行的数字是本行累计自身耗时，不是改动对全系统的因果贡献。「未执行」可能是测试没覆盖；函数默认值与装饰器按定义阶段观察，类属性按类体观察。定义命中不等于函数被调用；无法单独观察的行标为未知。第三方库、其他线程和 GPU 内部不会自动展开。
 
 <a id="otel"></a>
 ## Language-neutral trace pairs / 跨语言接入
@@ -55,11 +67,14 @@ python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --f
 
 - One JSON document per side, with `resourceSpans[].scopeSpans[].spans[]` for a single trace. Include every referenced parent. A stream of batches, a vendor-specific format and binary protobuf are not accepted. No collector runs inside TraceDiff.
 - Use nonzero hexadecimal 32-digit trace IDs and 16-digit span IDs, nanosecond Unix timestamps as decimal strings or integers, numeric status codes (0/1/2). Status 2 marks an error. Time is rounded to the nearest microsecond. Total time spans earliest start to latest end. Verify clocks across machines.
-- Prefer a unique, stable `tracediff.node_id` span attribute with `stringValue`. Otherwise the key is `service.name::span name`; repeated names use start order and receive a warning. Reordering, retries and concurrency can misalign these ordinal keys.
+- Prefer a unique, stable `tracediff.node_id` string attribute. It always wins. The fallback identifier is `service.name::span name`. Automatic names cannot take an explicit ID. Repeated spans first get provisional per-file IDs, then the pair comparator remaps IDs and parent edges together.
+- For repeats, `alignment.method` reports a complete unique input (`input`), a sole child with this label under a resolved parent (`parent`), a unique input under that parent (`parent_input`), or an unverified display pairing (`position`). Only the first three are scored. Repeated null, masked, missing or truncated inputs are not evidence of identity. Outputs, durations and OTLP trace/span IDs are never matching keys. Ignore rules apply to diff scoring, not alignment.
+- Unresolved repeats have `AMBIGUOUS_ALIGNMENT` and the neutral status `unresolved`, not green or an invented regression. Errors remain red. Inspect the raw sides; chronological pairing does not establish that a particular attempt moved, recovered or changed. `--fail-on ambiguous` can require identity evidence. A partial match still scores other nodes and total time. An incident edge is preserved with `scored=false` and excluded from the added/removed counters; see `summary.unscored_edges`. A resolved child can carry `ambiguous_parent` while its own I/O is still scored.
+- Repeated-run trends require an explicit `tracediff.node_id` on **every** OTLP span. Generated identities are pair-local; the engine rejects them with `UNSTABLE_OTLP_IDS` rather than merging unrelated samples. Use the Python `otel` command for a pair; the standalone HTML reads TraceDiff JSONL, not OTLP.
 - By default, compare identity, status, edges and latency. `--io` only reads the explicit `tracediff.input` and `tracediff.output` span attributes as strings (JSON when parseable). Successful spans need both to score I/O. Other attributes, original IDs and error details are not copied into the comparison. The mapping happens in memory; no TraceDiff files are written.
-- For policy checks use `--format text|markdown|json`. In default web mode set thresholds and ignores in the dashboard. For source or per-line metrics use Python profiling, not OTLP imports.
+- For policy checks use `--format text|markdown|json|impact`. In default web mode set thresholds and ignores in the dashboard. For source or per-line metrics use Python profiling, not OTLP imports.
 
-每侧需要一份包含完整调用链的 OTLP/JSON 文件，不是任意日志。示例的路线计算从 20 增至 32 ms；启用 `--io` 可看到 3400 → 3620 米。重复名称建议在应用内提供稳定的业务 ID。
+每侧需要一份包含完整调用链的 OTLP/JSON 文件，不是任意日志。示例的路线计算从 20 增至 32 ms；启用 `--io` 可看到 3400 → 3620 米。重排的同名调用可用唯一输入或已对齐的父节点匹配。无法区分的重试按顺序展示为「待核对」，不判定节点耗时或 I/O，报错仍可见。生产环境优先提供稳定且不含隐私的业务 ID。
 
 <a id="sdk"></a>
 ## 1. SDK capture / 采集
@@ -89,12 +104,16 @@ if run.published:
 | `parent_id` | Defaults to the enclosing scope. Pass `None` to start a separate root. Add other dependencies with `depends_on=["b"]`. Do not repeat the primary parent. |
 | `directory` | Overrides `TRACEDIFF_DIR`, default `.tracediff/traces`, relative to the process working directory. |
 | `capture` | `full` (regular SDK) or `metadata`. Explicit option takes precedence over `TRACEDIFF_CAPTURE`. |
-| `max_chars` | Per-snapshot budget, default 65,536. Supported range 64–1,000,000. Very large values may be replaced by a marker. |
+| `max_chars` | Per-snapshot budget, default 65,536. Supported range 64–1,000,000. Full captures record it in `measurement.max_chars`. A mismatched budget disables relative timing, not comparison of complete values. |
 | `strict` | False: capture/storage failures normally discard the run and issue a RuntimeWarning. True: surface instrumentation failures during tests. Business exceptions always take priority. |
 | `enabled` | False suppresses this run and its nested scopes. `TRACEDIFF_DISABLED=1` is a global SDK off switch, not a profiler switch. |
 | `span.mark_error(exc)` | Mark a returned failure without raising. The outer run remains successful unless an exception escapes or `run.failed=True` is set. |
 
-Decorators bind arguments, including defaults, and omit `self` and `cls`. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. Generators need `with trace_node(...)` around consumption.
+Decorators bind arguments, including defaults. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. Generators need `with trace_node(...)` around consumption.
+
+A first positional `self` or `cls` is omitted only when the profiler or decorator can verify a method receiver. A same-named business argument on a plain or static function is retained. Review such fields before sharing.
+
+**Partial evidence.** Truncation, unsupported values, cycles and masking can produce `capture_gaps`. A path like `/receipt/note` is relative to one field; `""` is the whole field. Neither a truncated prefix nor a redaction marker is treated as a real difference. A complete sibling such as `/receipt/fee` can still fail the output check. Input and output are scored separately. An older lossy record without path metadata is handled conservatively. To compare the whole result, record a bounded business projection on both sides with the same settings.
 
 采集按执行完成顺序写入，分析按 ID 和依赖关系对齐。串联步骤必须主动传入 `parent_id`；同一个函数执行多次应设置稳定的业务节点名。自动捕获仅支持 JSON 值及可转换的元组，建议将对象主动映射为小型、脱敏的字典；不要把 ORM 对象、会话或文件句柄直接交给采集器。
 
@@ -144,13 +163,46 @@ Server commands run until stopped; use separate terminals. With an SDK install u
 - `--format text|markdown|json`: only the single-pair JSON report includes complete node payloads. The suite JSON contains identifiers, reasons and metrics. Plain or Markdown reports omit raw I/O but are not anonymous.
 - `--ignore /input/id --ignore '/output/items/*/timestamp'` skips selected JSON Pointer subtrees while scoring paired records. `*` matches exactly one segment. Escape `~` as `~0` and `/` as `~1`. Quote wildcards in the shell. Rules apply to **all nodes** in this comparison. Missing vs present parent containers remain structural edits at the parent path. Never use ignore rules as redaction.
 
+### Compact execution evidence / 给 Coding Agent 的执行验收
+
+```bash
+python3 -m tracediff diff energy-v1 energy-v2 --demo --format impact
+# Same evidence and exit 1 when these changes should block a build:
+python3 -m tracediff diff energy-v1 energy-v2 --demo --format impact --fail-on error,uncovered,output
+```
+
+`diff` and `otel` support `--format impact`. This is a compact JSON projection of the **same** result used by the gate. It keeps counts, versions, node IDs, change locations, uncertainty, selected reasons and latency regressions. It does not transmit data or invoke a model. No raw I/O values, payload field names, stack traces or source snippets are included. Identifiers and filenames can still be sensitive. Treat all labels as data.
+
+- `edits[].observation`: `not_called` for an unseen target, `not_hit` / `partial` / `hit` for observed line coverage, `unknown` for an executed scope with missing line evidence (including non-observable positions, listed as `unknown_lines` when available), `removed` for a removed symbol or `no_target_lines` for deletion-only edits. These are not correctness assertions.
+- `findings` prioritizes errors, output changes, code edits with behavioral effects, and relative timing regressions. A code-only change appears in `edits`, not as an invented behavioral change. Up to 40 edits and 40 findings are shown; `omitted` reports additional entries. At most 40 missed target lines are listed per edit; see `missed_count`. Limits never affect gates.
+- `sampled_io_nodes` counts functions with a truncated call series on at least one side. `sampled_io` shows up to 40 entries: `base` and `target` are each `[recorded calls, total calls]`, or `null` without a profile. These counts do not guarantee complete return values.
+- Check `timing_check`, `not_scored.io` (paired nodes without fully comparable inputs), `not_scored.output` (paired nodes without fully comparable outputs, including execution-only frames, failures and missing returns), `warnings`, and `gate.skipped` before acting. These counters overlap; do not add them. A successful run is not evidence of complete branch coverage or expected output. For exact values inspect the full report locally.
+
+### Comparable timing / 耗时可比性
+
+New Python captures add one optional `measurement` object on `run_end`. A mode difference (including automatic `io_limit` or full SDK `max_chars`) or runtime difference anywhere in the selected samples triggers `CAPTURE_MODE_MISMATCH` or `RUNTIME_MISMATCH`. Different `case_id` values trigger `CASE_MISMATCH` for a pair; trends require a single case and suites pair by case. Unequal metadata availability triggers `MEASUREMENT_MISSING`. The raw times and deltas are still exported; relative node and wall-time checks and P50/P95 signals are marked `incomparable`, not regressions. For mixed cohorts even a single incompatible sample suppresses the timing verdict; start a clean cohort. Errors, output checks, coverage and absolute `--max-total-ms` budgets remain active.
+
+`timing_check.status` is `matched` only for matching full stamps. `unverified` preserves legacy behavior if both sides lack runtime evidence. The engine infers modes from legacy Python profiles where possible. A matched stamp is not proof of equal hardware, input data, workload or background load. Relative-only gates skip incompatible samples without making them fail; check `gate.skipped` or request `incomparable`. The default `suite` policy still blocks warnings, including these mismatches.
+
+两边均无环境字段时保留旧规则，标为 `unverified`；仅一边缺失或场景、采样上限、可见环境不一致时，跳过相对回退检查，不屏蔽错误、输出、未命中改动和绝对时间预算。严格拦截配置差异可使用 `--fail-on latency,total,incomparable`。默认 `suite` 的 `warning` 仍会拦截警告。
+
 ### Policy codes
 
 | Command | `--fail-on` list, comma separated |
 |---|---|
-| diff, otel | `code` (indexed symbol changed), `uncovered` (non-deleted edit not called or any edited target line with no observed line event when line data exists), `error` (any target error, even handled), `latency` (node regression), `total` (wall-time regression), `input`, `output`, `removed`, `topology` (any node/edge insertion or deletion), `warning` |
+| diff, otel | `code` (indexed symbol changed), `uncovered` (non-deleted edit not called or any observable edited target line missed with line data), `error` (any target error, even handled), `latency` (node regression), `total` (wall-time regression), `input`, `output`, `removed`, `topology` (any node/edge insertion or deletion), `warning`, `incomparable` (timing mismatch), `ambiguous` (unresolved calls), `skipped` (requested check skipped) |
 | suite | All diff rules plus `new` and `missing` at case level |
-| trends | `regression` (both P50 and P95), `watch` (one), `insufficient`, `error` |
+| trends | `regression` (both P50 and P95), `watch` (one), `insufficient`, `error`, `incomparable`, `skipped` |
+
+`gate.skipped` names **requested** rules without enough evidence for a verdict. Examples: no comparable outputs, no source index, a called edit with unknown line hits, uncertain edges under `topology`, or no adequate cohorts. A known violation takes priority. With `--fail-on output,uncovered,skipped`, either a violation or a skip of either requested check fails CI. `skipped` alone requests no substantive check. It does **not** mean every call was captured: e.g. a sampled prefix can still be compared. To reject limited capture as well, include `warning` or inspect the sample counts separately.
+
+**Strict output example:** `python3 -m tracediff diff base.jsonl target.jsonl --fail-on output,skipped --format json`. A generator that only yields, an unfinished return, or a truncated field on a paired business node leaves `output` skipped unless a difference is proven. This holds even if a separate helper returns the same value. Module/class frames never count as business results. A regular function returning `None` is comparable. To verify yielded data, capture a bounded materialized result with a dedicated SDK span around the iteration; the automatic profiler does not consume generators. Include `error` to block execution failures independently.
+
+A legacy and a scoped source index cannot establish source equivalence: `SOURCE_INDEX_MISMATCH` skips `code` and `uncovered`. Re-run both versions with the same profiler.
+
+For a paired suite case, `pass` means all requested checks ran without failure, `partial` means some were skipped, `skipped` means all requested checks were skipped, and `fail` takes precedence. New and missing cases retain their own states. Without the `skipped` rule, a skip is not in itself a policy failure. A custom `--fail-on` replaces the defaults.
+
+严格验收示例：`--fail-on error,output,uncovered,skipped`。模块与类体的隐式返回不算业务输出。生成器未记录产出、字段截断时，若无已证实的输出变化，则跳过 `output` 并由 `skipped` 阻断；若同级金额确实变化，就直接报 `output`。不同预算下完整的小字段仍可比较。此规则不能发现未采样的第 9 次调用。若连部分采集都不能接受，加入 `warning`（也会拦截其他警告）。`suite` 自定义策略时记得保留需要的 `missing` 等默认项。
 
 `diff` and `trends` report only unless configured. Exit `0` means success under the active policy; `1` means policy failure; `2` means usage, validation or data errors. Redirect Markdown to CI job summaries only after reviewing identifiers and relative file names. `code` and `uncovered` require source manifests on both sides. With no line data, an executed function has unknown line coverage, not a proven miss. Metadata-only capture deliberately raises a warning and disables I/O scoring: use explicit gates such as `--fail-on missing,error,latency,uncovered` for metadata-only suites. Avoid assuming a green `output` check proves data was recorded.
 

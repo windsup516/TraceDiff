@@ -4,7 +4,12 @@ from decimal import Decimal
 
 
 def latency(
-    base: float | None, target: float | None, threshold_pct: float, min_delta_ms: float
+    base: float | None,
+    target: float | None,
+    threshold_pct: float,
+    min_delta_ms: float,
+    *,
+    comparable: bool = True,
 ) -> dict:
     out = {
         "threshold_pct": threshold_pct,
@@ -22,7 +27,10 @@ def latency(
         delta * 100 > before * Decimal(str(threshold_pct))
     )
     pct = float(delta * 100 / before) if before else (0 if delta == 0 else None)
-    if delta == 0:
+    if not comparable:
+        trend = "incomparable"
+        regressed = False
+    elif delta == 0:
         trend = "equal"
     elif delta < 0:
         trend = "faster"

@@ -1,8 +1,8 @@
 <div align="center">
   <img src="frontend/public/mark.svg" width="56" alt="TraceDiff">
   <h1>TraceDiff</h1>
-  <p><strong>改一行代码，看见哪一步变慢了、哪个结果变了、哪条分支根本没跑。</strong><br>
-  Save an edit. See which steps ran, what changed, and where the time went.</p>
+  <p><strong>Git diff for program execution.</strong><br>
+  Git 告诉你改了什么，TraceDiff 告诉你哪些改动跑到了、结果哪里变了、时间花在哪一步。</p>
   <p><a href="https://windsup516.github.io/TraceDiff/?demo=compute&amp;lang=zh"><b>在线体验</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
   <p><a href="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml"><img src="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>　Python 3.10+　·　No runtime dependencies　·　MIT</p>
 </div>
@@ -11,16 +11,18 @@
 
 **TraceDiff 把两次运行放在同一张图上。** 适合算账、数据处理、优化算法、后端接口和 AI Agent。普通 Python 脚本无需加装饰器；其他语言可以对比 OpenTelemetry 导出的两次调用链。无需账户、数据库、Docker 或模型密钥。
 
+**[v0.3.0](https://github.com/windsup516/TraceDiff/releases/tag/v0.3.0) · 验收自己或 AI 写的代码。** Python 3.12+ 可以用 `--hits` 检查修改行是否执行，保留函数耗时，不逐行计时。采集不完整时，报告区分「已确认变化」和「证据不足」，CI 也可以拦下缺少证据的检查。
+
 ## 从哪里开始？
 
 | 我想…… | 最短路径 |
 |---|---|
 | 先看效果 | 点开 [电费计算](https://windsup516.github.io/TraceDiff/?demo=compute&lang=zh) · [网关升级](https://windsup516.github.io/TraceDiff/?demo=gateway&lang=zh) · [429 降级](https://windsup516.github.io/TraceDiff/?demo=429&lang=zh) |
 | 离线看报告 | 下载 [TraceDiff.html](https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html)，双击即可。可拖入两份 TraceDiff JSONL，在浏览器内对比 |
-| 分析自己的程序 | 把 [TraceDiff-0.2.0.pyz](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz) 放到项目目录，用项目自己的 Python 运行下面的命令 |
+| 分析自己的程序 | 把 [TraceDiff-0.3.0.pyz](https://github.com/windsup516/TraceDiff/releases/download/v0.3.0/TraceDiff-0.3.0.pyz) 放到项目目录，用项目自己的 Python 运行下面的命令 |
 
 ```bash
-python3 TraceDiff-0.2.0.pyz watch --lines main.py
+python3 TraceDiff-0.3.0.pyz watch main.py
 ```
 
 把 `main.py` 换成你的计算入口。首次运行自动打开本地看板。保存入口或它导入的本地 Python 文件，TraceDiff 就用新进程重跑，对比最近两次记录。可以暂停跟随、任选历史版本。按 **Ctrl+C** 停止。
@@ -36,6 +38,21 @@ python3 -m tracediff watch --lines --source --io examples/energy.py
 ```
 
 把 [energy.py](examples/energy.py) 的 `cents_per_kwh = 50` 改为 `55` 并保存。点 **usage_fee → 输出** 看三次调用；再点 **代码与耗时 → 直接调用方 → 输出** 看账单。改回 `50` 即可观察恢复。只看内置示例可运行 `python3 -m tracediff demo --port 0`，macOS 也可双击 [TraceDiff.command](TraceDiff.command)。
+
+### 用一次对比验收代码改动
+
+```bash
+python3 -m tracediff diff energy-v1 energy-v2 --demo --format impact
+```
+
+不启动服务器，直接得到适合 Coding Agent 或 CI 读取的精简 JSON：**3 个代码改动、2 个输出变化、1 个未执行的函数**。调价发生在 `energy.py:14`，账单结果也跟着变化；夜间优惠 `energy.py:23` 根本没跑到。加 `--fail-on error,output,uncovered` 时本例按预期退出 1。报告不含参数、结果正文或源码，仍含节点 ID、版本与相对位置。
+
+- **先看能不能比。** 场景、采集模式、I/O 采样上限或记录的环境不一致时，保留实测时间，跳过相对耗时判定。需要拦截不可比的记录，加 `--fail-on incomparable`。
+- **再看采到了多少。** 自动分析默认不存 I/O；加 `--io` 后每个函数只留前 8 次。第 9 次才出错？两版都用 `--io --io-limit 12`（可选 1–128），或单独复现该输入。查看 `sampled_io`，未采集的调用不能算验证通过。
+- **区分定义和调用。** 移动函数定义可能改变默认值；看板按实际执行的外层、类体和函数体分别标记。解释器无法独立观察的行显示为未知，而非未命中。
+- **只判定有证据的变化。** 说明文字被截断不算输出漂移，完整的运费从 0 变为 600 仍会被发现。未采到生成器产出时，模块的隐式返回值不算验收通过。
+- **让检查缺项也能阻断 CI。** `--fail-on error,output,uncovered,skipped` 同时检查报错、输出变化、未命中修改及所选检查缺少证据的情况。部分采样不一定触发 `skipped`，详见[门禁说明](docs/guide.md#cli)。
+- **不要把调用顺序当成业务身份。** OTLP 优先使用稳定 ID；同名调用可按唯一输入或已对齐的上游匹配。无法区分的重试标为「待核对」，不会当作一致或输出漂移。详见[对齐规则](docs/guide.md#otel)。
 
 ## 同一张账单，三种不同的修改
 
@@ -79,7 +96,7 @@ python3 -m tracediff watch --lines --source --io examples/energy.py
 
 1. **普通 Python 程序**：`watch` 保存后重跑，`run` 仅运行一次。自动分析限于主线程及静态发现的项目内 Python 文件。C/C++ 扩展、GPU 内核、其他线程或进程内部不会自动展开。
 2. **其他语言的系统**：有 [OTLP/JSON](docs/guide.md#otel) 时用 `otel`。每个文件一条完整 trace，按 span 比较，不会自动读取其他语言的源码。也可按 [JSONL 规范](docs/schema.json) 直接写运行记录。
-3. **后端和 Agent**：在目标环境安装 [wheel](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/tracediff-0.2.0-py3-none-any.whl) 或从仓库运行 `python3 -m pip install .`，用 [Python SDK](docs/guide.md#sdk) 标记业务节点，或使用 [ASGI 采样](docs/guide.md#asgi)。
+3. **后端和 Agent**：在目标环境安装 [wheel](https://github.com/windsup516/TraceDiff/releases/download/v0.3.0/tracediff-0.3.0-py3-none-any.whl) 或从仓库运行 `python3 -m pip install .`，用 [Python SDK](docs/guide.md#sdk) 标记业务节点，或使用 [ASGI 采样](docs/guide.md#asgi)。
 
 ```bash
 # 通用示例：配送路径计算新增路况检查，路线步骤 20 → 32 ms，距离增加 220 米
@@ -148,18 +165,24 @@ flowchart LR
 <a id="english"></a>
 ## English
 
-**TraceDiff compares executions before and after a code edit.** Follow a calculation from changed lines to call counts, per-step costs, and differences in the final result. No account, database, Docker, model key or runtime package dependency.
+**Git diff for program execution.** Follow a calculation from changed lines to call counts, per-step costs, and differences in the final result. No account, database, Docker, model key or runtime package dependency.
 
-[Try the live demo](https://windsup516.github.io/TraceDiff/?demo=compute&lang=en) · [Download the offline HTML](https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html) · [Portable Python profiler](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz)
+[Try the live demo](https://windsup516.github.io/TraceDiff/?demo=compute&lang=en) · [Download the offline HTML](https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html) · [Portable Python profiler](https://github.com/windsup516/TraceDiff/releases/download/v0.3.0/TraceDiff-0.3.0.pyz)
 
 [![Electrical billing: three source edits, five executed steps](docs/screenshots/compute-en.png)](https://windsup516.github.io/TraceDiff/?demo=compute&lang=en)
+
+**[New in v0.3.0](https://github.com/windsup516/TraceDiff/releases/tag/v0.3.0):** `python3 -m tracediff watch --hits main.py` records line presence without line costs on Python 3.12+. `python3 -m tracediff diff energy-v1 energy-v2 --demo --format impact` returns a compact, payload-free change summary for a coding agent. Different cases, capture settings or runtimes suppress relative timing checks; unresolved OTLP retries are not scored as output drifts.
+
+With `run` or `watch`, opt in to sampled arguments and results via `--io` (first 8 calls per function). To investigate a later call, rerun **both** versions with e.g. `--io --io-limit 12` (1–128). Inspect `sampled_io` and `gate.skipped`; an unrecorded call is not a passing test. See [policy codes](docs/guide.md#cli) for strict gates.
+
+Declaration order, class bodies and calls have distinct execution evidence. With `--fail-on output,skipped`, an omitted generator result or a truncated field cannot silently pass. A complete sibling field can still prove a real change. [Reproduce these cases](docs/verification.md#execution-evidence).
 
 ### Watch an ordinary script
 
 Put the portable file next to a trusted, repeatable entry point. Use the project's own Python 3.10+ interpreter:
 
 ```bash
-python3 TraceDiff-0.2.0.pyz watch --lines main.py
+python3 TraceDiff-0.3.0.pyz watch main.py
 ```
 
 The first run opens a local dashboard. Saving the entry point or a discovered local import starts a fresh process and compares the latest two records. Pausing the view does **not** pause execution. Stop with Ctrl+C. Use `run` for a single execution. Source text and I/O are opt-in.

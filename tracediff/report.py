@@ -11,9 +11,41 @@ from .engine.validation import check_ms
 
 def gate(result, fail_on="", max_total_ms=None):
     requested = {v.strip() for v in fail_on.split(",") if v.strip()}
+    incomparable = result["timing_check"]["status"] == "incomparable"
+    skipped = set()
     if "summary" in result:
+        relative = {"latency", "total"}
         s = result["summary"]
+        paired = [
+            n
+            for n in result["nodes"]
+            if n["base"] and n["target"] and n.get("alignment", {}).get("method") != "position"
+        ]
+        if not paired:
+            skipped.add("latency")
+        # A complete helper cannot vouch for an incomplete business value.
+        # Modules / classes have no business return and contribute neither.
+        for field, flag in (("input", "comparable"), ("output", "output_comparable")):
+            if not any(n["io_diff"][flag] for n in paired) or any(
+                n["io_diff"][field + "_incomplete"] for n in paired
+            ):
+                skipped.add(field)
+        if "SOURCE_INDEX_MISMATCH" in result["warnings"] or not all(
+            any(n[side] and n[side].get("source_index") for n in result["nodes"])
+            for side in ("base", "target")
+        ):
+            skipped.update({"code", "uncovered"})
+        elif any(
+            edit["executed_after"]
+            and edit["after_lines"]
+            and (edit["hit_after"] is None or edit.get("unknown_after"))
+            for edit in result["code_changes"]
+        ):
+            skipped.add("uncovered")
+        if s["unscored_edges"]:
+            skipped.add("topology")
         facts = {
+            "ambiguous": s["ambiguous"],
             "error": bool(s["error"] or result["target_run"]["status"] == "error"),
             "input": s["input_drifts"],
             "output": s["output_drifts"],
@@ -30,12 +62,21 @@ def gate(result, fail_on="", max_total_ms=None):
             "warning": result["warnings"],
         }
     else:
+        relative = {"regression", "watch"}
         rows = [result["overall"], *result["nodes"]]
         facts = {
             status: any(n["signal"] == status for n in rows)
             for status in ("regression", "watch", "insufficient")
         }
         facts["error"] = any(n["target"]["errors"] for n in rows)
+        if not any(n["signal"] in ("stable", "regression", "watch") for n in rows):
+            skipped.update(relative)
+    if incomparable:
+        skipped.update(relative)
+    facts["incomparable"] = incomparable
+    # A definite failure always takes precedence over missing evidence.
+    skipped = {rule for rule in requested & skipped if not facts[rule]}
+    facts["skipped"] = bool(skipped)
     if requested - facts.keys():
         raise TraceError("INVALID_GATE", "Use --fail-on with: " + ", ".join(sorted(facts)))
     failed = sorted(rule for rule in requested if facts[rule])
@@ -43,7 +84,22 @@ def gate(result, fail_on="", max_total_ms=None):
         check_ms(max_total_ms, "INVALID_BUDGET")
         if result["summary"]["total_target_ms"] > max_total_ms:
             failed.append("max_total_ms")
-    return {"failed": failed, "enabled": sorted(requested), "max_total_ms": max_total_ms}
+    return {
+        "failed": failed,
+        "enabled": sorted(requested),
+        "max_total_ms": max_total_ms,
+        "skipped": sorted(skipped),
+    }
+
+
+def timing_notice(result):
+    check = result["timing_check"]
+    if check["status"] == "unverified":
+        return "Timing environment unverified: runtime metadata not recorded on either side."
+    if check["status"] != "incomparable":
+        return ""
+    fields = ", ".join(check["differences"]) or "incomplete measurement metadata"
+    return f"Relative timing skipped ({fields}). Rerun the same case with matching options and Python environment."
 
 
 def _safe(label):
@@ -86,8 +142,6 @@ def report(result, markdown=False):
                 "Same recorded input, different output: "
                 + ", ".join(_safe(v) for v in d["same_input_drift"])
             )
-        if result["warnings"]:
-            text.append("Warnings: " + ", ".join(result["warnings"]))
         if result["code_changes"]:
             edits = []
             for edit in result["code_changes"]:
@@ -104,7 +158,17 @@ def report(result, markdown=False):
                     if not edit["hit_after"]
                     else f"{len(edit['hit_after'])}/{len(edit['after_lines'])} lines hit"
                 )
-                edits.append([edit["name"], where, edit["kind"], observed])
+                if edit.get("unknown_after"):
+                    observed = (
+                        observed + "; " if uncovered(edit) else ""
+                    ) + "line evidence incomplete"
+                marks = edit.get("bindings_after") or edit.get("bindings_before") or []
+                label = edit["name"]
+                if marks:
+                    label += " · " + ", ".join(
+                        dict.fromkeys(f"{kind}: {name}" for _, kind, name in marks[:3])
+                    )
+                edits.append([label, where, edit["kind"], observed])
             text.append(_table(["Code", "Location", "Edit", "Target"], edits, markdown))
         cols = ["Node ID", "Status", "Base ms", "Target ms", "Δ ms", "Δ %", "Reason"]
         rows = [
@@ -119,6 +183,10 @@ def report(result, markdown=False):
             ]
             for n in result["nodes"]
         ]
+        if any("alignment" in n for n in result["nodes"]):
+            cols.append("Match by")
+            for row, node in zip(rows, result["nodes"], strict=True):
+                row.append(node.get("alignment", {}).get("method", "—"))
         if any((n["target"] or n["base"]).get("profile") for n in result["nodes"]):
             cols.extend(["Calls (B/T)", "Self ms (B/T)"])
             for row, node in zip(rows, result["nodes"], strict=True):
@@ -161,10 +229,49 @@ def report(result, markdown=False):
                     n["signal"],
                 ]
             )
+    if "SOURCE_INDEX_MISMATCH" in result["warnings"]:
+        text.append(
+            "Different source index formats. Recapture both versions before checking code or line hits."
+        )
+    if "AMBIGUOUS_ALIGNMENT" in result["warnings"]:
+        text.append(
+            "Position-only matches: I/O, node timing and incident edges not scored. "
+            "Supply stable tracediff.node_id attributes."
+        )
+    if "summary" in result and any(
+        "SAMPLED_IO" in row.get("capture_warnings", ())
+        for n in result["nodes"]
+        for row in (n["base"], n["target"])
+        if row
+    ):
+        text.append(
+            "Sampled I/O only: later calls may differ. Increase --io-limit on both runs or isolate the case."
+        )
+    if "summary" in result and any(
+        n["io_diff"]["input_incomplete"] or n["io_diff"]["output_incomplete"]
+        for n in result["nodes"]
+    ):
+        text.append(
+            "Incomplete I/O: missing values are not scored. Check the capture limits or "
+            "record the materialized result of an iterator."
+        )
+    if message := timing_notice(result):
+        text.append(message)
+    if result["warnings"]:
+        text.append("Warnings: " + ", ".join(result["warnings"]))
     text.append(_table(cols, rows, markdown))
     policy = result["gate"]
     if policy["enabled"] or policy["max_total_ms"] is not None:
-        text.append(
-            "Gate: " + ("FAILED · " + ", ".join(policy["failed"]) if policy["failed"] else "PASS")
-        )
+        status = "FAILED · " + ", ".join(policy["failed"]) if policy["failed"] else "PASS"
+        if policy["skipped"]:
+            if not policy["failed"]:
+                status = (
+                    ""
+                    if policy["skipped"] == policy["enabled"] and policy["max_total_ms"] is None
+                    else "PARTIAL"
+                )
+            status = (
+                (status + " · " if status else "") + "SKIPPED · " + ", ".join(policy["skipped"])
+            )
+        text.append("Gate: " + status)
     return ("## " if markdown else "") + ("\n\n" if markdown else "\n").join(text)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
+import sys
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -29,7 +31,18 @@ def _folder(version: str) -> str:
 
 
 class RunWriter:
-    def __init__(self, version: str, case_id: str, directory=None):
+    def __init__(self, version: str, case_id: str, directory=None, *, collector, io, lines=False):
+        # Snapshot before the workload can change process state. Never record a
+        # hostname, executable, working directory, environment, or command line.
+        self.measurement = {
+            "collector": collector,
+            "lines": lines,
+            "io": io,
+            "python": ".".join(map(str, sys.version_info[:3])),
+            "implementation": sys.implementation.name,
+            "platform": sys.platform,
+            "machine": re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")[:64],
+        }
         self.run_id = uuid.uuid4().hex
         self.identity = {
             "schema_version": 1,
@@ -74,7 +87,11 @@ class RunWriter:
             # Topology validation at commit needs identities and edges, not retained I/O.
             self.skeleton.append(
                 {
-                    **{k: v for k, v in record.items() if k not in ("source_index", "profile")},
+                    **{
+                        k: v
+                        for k, v in record.items()
+                        if k not in ("source_index", "profile", "capture_gaps")
+                    },
                     "tags": {},
                     "input": None,
                     "output": None,
@@ -95,6 +112,7 @@ class RunWriter:
                 "type": "run_end",
                 "node_count": len(self.skeleton),
                 "duration_ms": duration,
+                "measurement": self.measurement,
                 "status": status,
                 "started_at": self.started_at,
             }

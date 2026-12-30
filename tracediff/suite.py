@@ -43,6 +43,9 @@ def suite(
         "topology",
         "removed",
         "warning",
+        "incomparable",
+        "ambiguous",
+        "skipped",
     }
     if requested - allowed:
         raise TraceError("INVALID_GATE", "Expected: " + ", ".join(sorted(allowed)))
@@ -81,11 +84,25 @@ def suite(
                 min_delta_ms=min_delta_ms,
                 ignore=ignore,
             )
-            failed = gate(result, paired_rules, max_total_ms)["failed"]
+            policy = gate(result, paired_rules, max_total_ms)
+            failed = policy["failed"]
+            skipped_all = (
+                policy["skipped"] == policy["enabled"]
+                and bool(policy["skipped"])
+                and max_total_ms is None
+            )
             row.update(
-                state="fail" if failed else "pass",
+                state="fail"
+                if failed
+                else "skipped"
+                if skipped_all
+                else "partial"
+                if policy["skipped"]
+                else "pass",
                 failed=failed,
                 summary=result["summary"],
+                skipped=policy["skipped"],
+                timing_check=result["timing_check"],
                 warnings=result["warnings"],
                 diagnostics=result["diagnostics"],
                 changes=[
@@ -111,7 +128,23 @@ def suite(
 def format_suite(result, markdown=False):
     title = f"TraceDiff · {_safe(result['base_version'])} → {_safe(result['target_version'])}"
     rows = []
+    notes = []
     for case in result["cases"]:
+        if case.get("timing_check", {}).get("status") == "incomparable":
+            notes.append(
+                _safe(case["case_id"])
+                + ": relative timing skipped · "
+                + ", ".join(case["warnings"])
+            )
+        if "AMBIGUOUS_ALIGNMENT" in case.get("warnings", []):
+            notes.append(
+                _safe(case["case_id"])
+                + ": ambiguous matches; some I/O, node timings and incident edges not scored"
+            )
+        if case.get("skipped"):
+            notes.append(
+                _safe(case["case_id"]) + ": skipped checks · " + ", ".join(case["skipped"])
+            )
         diag = case.get("diagnostics", {})
         leads = diag.get("errors") or diag.get("same_input_drift") or []
         if not leads and diag.get("slowest_regression"):
@@ -127,5 +160,5 @@ def format_suite(result, markdown=False):
     table = _table(["Case", "State", "Failed checks", "Inspect first"], rows, markdown)
     summary = f"{len(result['cases'])} cases · {len(result['failed'])} failed"
     return ("## " if markdown else "") + ("\n\n" if markdown else "\n").join(
-        [title, table, summary]
+        [title, table, *notes, summary]
     )

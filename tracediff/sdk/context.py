@@ -72,8 +72,15 @@ def trace_run(
         redact_keys = (redact_keys,)
     enabled = enabled and os.getenv("TRACEDIFF_DISABLED", "").lower() not in {"1", "true", "yes"}
     rec = Recording(
-        RunWriter(version, case_id, directory), strict, capture, redact_keys, max_chars, enabled
+        RunWriter(version, case_id, directory, collector="sdk", io=capture == "full"),
+        strict,
+        capture,
+        redact_keys,
+        max_chars,
+        enabled,
     )
+    if capture == "full":
+        rec.writer.measurement["max_chars"] = max_chars
     if enabled:
         try:
             rec.writer.start()
@@ -118,7 +125,7 @@ class Span:
 
     def set_input(self, value):
         if self.snapshot:
-            self.input = self.snapshot.take(value)
+            self.input = self.snapshot.take(value, "input")
         return value
 
     def _returned(self, value):
@@ -128,7 +135,7 @@ class Span:
 
     def set_output(self, value):
         if self.snapshot:
-            self.output = self.snapshot.take(value)
+            self.output = self.snapshot.take(value, "output")
         return value
 
 
@@ -197,12 +204,18 @@ def node_context(spec, inputs=None):
                 "latency_ms": (stop - start) // 1000 / 1000,
                 "status": "error" if failure is not None else "ok",
                 "error": details,
-                "input": snap.scrub(span.input),
-                "output": None if failure is not None else snap.scrub(span.output),
+                "input": snap.scrub(span.input, "input"),
+                "output": None if failure is not None else snap.scrub(span.output, "output"),
                 "tags": snap.scrub(tags) if isinstance(tags, dict) else {},
             }
             if snap.warnings:
                 record["capture_warnings"] = sorted(snap.warnings)
+                if snap.mode == "full":
+                    # {} distinguishes tag/exception-only truncation from legacy
+                    # records whose warnings have no field attribution.
+                    if failure is not None:
+                        snap.gaps.pop("output", None)
+                    record["capture_gaps"] = snap.gaps
             with rec.writer.lock:
                 if rec.enabled:
                     rec.writer.append(record)

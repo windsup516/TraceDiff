@@ -14,7 +14,8 @@ flowchart TD
     D --> A["Align by node_id"]
     A --> G["Direct parents + edge sets + source changes"]
     A --> I["JSON Pointer + line diff"]
-    A --> L["Exact threshold checks"]
+    A --> M["Compare capture settings and runtime"]
+    M --> L["Exact thresholds or unscored deltas"]
     G & I & L --> R["Status, reason list and diagnostic leads"]
     D --> P["Case cohorts"]
     P & R --> U["CLI or local dashboard"]
@@ -24,7 +25,7 @@ flowchart TD
 
 Each line follows [schema.json](schema.json), a JSON Schema 2020-12 definition for individual records. UTF-8, no duplicate keys, nonfinite numbers, or blank lines. Each file contains zero or more nodes in any order, then one required `run_end`. All rows agree on schema version, run ID, version and case ID. Timestamps include a UTC offset; node timing uses a monotonic clock. The SDK stores a temporary file until final validation and atomic publication. Atomic visibility does not guarantee durability after power loss.
 
-Runtime checks also enforce graph invariants and numeric bounds. A single run may have multiple roots. Parent and additional dependencies form an unordered, unique set of direct predecessors. Node names are labels; a changed ID is not matched by name, position or value. Never assume that a skipped node was deleted from source code.
+Runtime checks also enforce graph invariants and numeric bounds. A single run may have multiple roots. Parent and additional dependencies form an unordered, unique set of direct predecessors. Node names are labels; a changed ID is not matched by name, position or value. Never assume that a skipped node was deleted from source code. The OTLP adapter is the exception for provisional importer-generated IDs; it resolves repeated spans before ordinary node comparison. Hand-authored SDK IDs never participate in heuristic matching.
 
 ## Python edit loop
 
@@ -43,6 +44,8 @@ The watcher runs from the CLI only. It polls a set of indexed source paths, debo
 
 A static pass resolves imports under the project root and names functions by relative path and lexical name, not absolute line number. Repeated definitions get ordinal suffixes. The index records token fingerprints (notably including indentation depth and literals) by line, and groups them by symbol. Blank lines, comments and many cosmetic edits are intentionally invisible. Moving or renaming a symbol can yield delete + add. Generated code, dynamic imports, import aliases resolved by custom loaders, changes to inputs, and changes to the interpreter or environment are not a source index. Compare the same interpreter and configuration on both sides. Removing an import can remove a file from the index without deleting it from disk.
 
+The ordered token stream of an enclosing scope includes declaration headers, defaults and decorators. Only a function's suite belongs to its call frame. A class owns its class body and method declarations. A one-line `def` may therefore contribute two distinct fingerprints on one physical line. Moving a declaration across an assignment changes the enclosing hash without renaming the function. A pure reordering reports all changed slots; it does not infer which statement the developer dragged.
+
 The runner aggregates active frames under one node per symbol. Re-entering a suspended coroutine is not a new invocation. Synchronous blocking counts as active time. The profiler subtracts measured callback time, but event dispatch and altered execution overhead remain. A node's billed inclusive time counts only its outermost recursion depth. Caller counts retain recursive back edges even when drawing them would violate the DAG. Ordering into a DAG is for visualization, not a full event log.
 
 | JSONL extension | Interpretation |
@@ -50,11 +53,37 @@ The runner aggregates active frames under one node per symbol. Re-entering a sus
 | `profile.file`, `line`, `end_line`, `code_hash` | Relative location and token fingerprint, independent of the stable ID |
 | `calls`, `self_ms`, `mean_ms`, `max_ms`, `max_call` | Count, exclusive time, mean active inclusive time/call, maximum and its 1-based ordinal |
 | `call_us`, `intervals` | Up to 128 active invocation durations in entry order, and independently up to 128 outer segments `[start_us, duration_us]` |
+| `run_end.measurement` | `collector`, `lines`, `io` plus a runtime bundle: `implementation`, `python` (major.minor.patch), `platform`, `machine`. Optional on v1 readers; mode-only stamps are supported. Automatic I/O capture defaults to 8 calls per function; its optional `io_limit` (1–128) requires `io=true`, not SDK. Full SDK captures instead record `max_chars` (64–1,000,000); a missing SDK budget is not assumed to be the default. A different case, collector, I/O budget or runtime prevents relative timing verdicts. |
+| `profile.scope`, `source_index[].scope` | `module`, `class` or `function`. A module or class frame contributes execution evidence but no business arguments or return. |
+| `source_index[].bindings` | Declaration lines `[line, "definition" or "decorator", qualified name]` owned by the enclosing frame. |
+| `profile.unobservable_lines` | Indexed lines without their own bytecode location or observed event. The interpreter may fold constant expressions. |
+| `capture_gaps` | Literal JSON Pointers by field, e.g. `{"output":["/items/0/note"]}`. A root pointer `""` excludes the entire field. |
+| `profile.hit_lines` | Presence-only sorted line numbers from `--hits`; `line_metrics` remains empty. An empty hit set is different from unknown coverage. |
 | `line_metrics` | Tuples `[line, hits, self_us]`; absent observations are different from zero elapsed microseconds |
 | `callers`, `io_count` | Direct caller ID → count; number of argument/return pairs kept. One pair is unwrapped, multiple pairs form arrays. A comparison with multiple samples wraps a single sample on the other side. |
 | `source_index` | On the entry node: symbols, including cold functions. Each symbol has `lines` of `[number, fingerprint, optional text]`. No text unless requested. |
 
-When both indexes exist the engine diffs per-symbol line fingerprints. The `code_changes` array is separate from the executed node union, so cold edits cannot invent a duration. For changed target lines `hit_after=null` means an executed function without line measurements, `[]` means no matching event, and an array lists actual matches. The `uncovered` policy skips deletions; it flags absent target execution or missed changed lines with known line data. This is not branch coverage.
+When both indexes use the same format, the engine compares per-symbol fingerprints. Old indexes remain readable; comparing an old index with a scoped one raises `SOURCE_INDEX_MISMATCH` and skips `code` and `uncovered`. Recapture both sides before checking code changes. Independent runtime evidence can still be compared.
+
+`code_changes` is separate from the executed node union: a cold edit cannot invent a duration. `bindings_before/after` mark declaration activity. A null `hit_after` means no line measurements; an empty array means no matching event. `unknown_after` lists changed lines with no independent observation point. The `uncovered` rule ignores deleted symbols and unknown lines. It fails when the target scope was not seen or an observable edited target line was missed. With incomplete evidence and no proven miss, the rule is skipped. This is not branch coverage.
+
+### Bounded call evidence
+
+Automatic `--io` retains the first N calls (default 8). Entry order is meaningful, not a business identifier. If either side has `SAMPLED_IO`, `io_diff.sample_prefix` caps scoring at the smallest sampled cutoff. Never trim a shorter, complete side to conceal an actual added call within that range. The original arrays and `calls_changed` remain available. `io_diff.comparable` covers recorded arguments; `output_comparable` also requires successful, observed returns. `GENERATOR_OUTPUT_OMITTED` and `SUSPENDED` do not imply a real `null` result.
+
+After sample alignment, exclude the union of missing input paths on both sides from input scoring, and likewise for output. Gaps use literal JSON Pointer segments (`~0` for `~`, `~1` for `/`); `*` has no special meaning. Missing keys or a lost tail may invalidate a whole container. A partial field cannot establish equality, but complete siblings still produce edits. A legacy lossy warning without `capture_gaps` conservatively disqualifies both fields; a literal marker string alone never does. The `input_incomplete` and `output_incomplete` flags describe missing captured values, not the separate operation-list display cap.
+
+### Optional presence monitoring
+
+With `--hits`, the regular function profiler registers local LINE events on the specific code object when the main thread first enters it. The callback records a line number and disables subsequent events for that bytecode location. One line can have several locations. Events from other threads never disable the owner’s observation. No hit counts or line costs are synthesized. Cleanup releases the selected slot and local event masks on success or failure. This does not accelerate full `--lines` tracing or profile native code.
+
+### OTLP repeat alignment
+
+Only compare explicit IDs with explicit IDs. For generated labels, anchor singletons and then occurrences that have a unique complete input on both sides. This allows calls to move between parents without hiding topology changes. Next walk resolved parent pairs with an iterative queue, matching sole children per label or inputs unique within that sibling group. Display the remainder in start order, preferring peers under matched parents. Such a position cannot establish identity; exclude it from per-node timing, I/O and recovery claims. Never use output, latency or the original span ID as matching evidence. A business input can change; when identity is critical, specify explicit IDs.
+
+Canonical tokens are transient, type-aware structural tuples. Object keys are sorted, lists preserve order, booleans do not equal integers. A redaction marker, input capture limit or null input prevents this match. Exports contain the matching method and provisional IDs, never input-derived tokens. Reproject both parents and node IDs into a collision-free namespace without mutating the validated runs.
+
+An edge touching a positional match stays visible with `scored=false`. Only scored changes affect the edge counters; `summary.unscored_edges` counts the rest. A resolved child with an uncertain direct parent gets `ambiguous_parent`. Its own I/O and timing remain eligible. A provisional OTLP ID is not a cohort key: repeated-run analysis requires explicit IDs or raises `UNSTABLE_OTLP_IDS`.
 
 ## Comparison acceptance matrix
 
@@ -62,6 +91,24 @@ One stable ID, matched case, equivalent recorded inputs and successful outputs u
 
 | Base → target | Expected result |
 |---|---|
+| Move `def price(r=rate)` across `rate=6` | stable function ID, different revision and enclosing fingerprint; `code` fails |
+| Change a default or decorator on an executed definition | hit in the enclosing scope, no implied function-body execution |
+| Change `Config.price` in an executed class | hit in class scope; no implicit business return |
+| Ordinary or static `cls` argument 5 → 6 | input change, no same-input lead; verified method receivers omitted |
+| Same 120-character output at SDK budgets 64 and 256 | no drift; skip `output` and relative timing, strict `output,skipped` exits 1 |
+| Truncated note plus a complete fee 0 → 600 | only fee is scored, `output` fails rather than skipping |
+| Generator plus unchanged helper | skip `output`; a helper cannot supply the missing yield evidence |
+| Identical code, `--lines` on one side only | `CAPTURE_MODE_MISMATCH`, raw deltas retained; no relative regression or exact-match claim |
+| Same script with different `case_id` | `CASE_MISMATCH`, skip relative timing; preserve other evidence |
+| Identical 12 calls, I/O budgets 8 vs 12 | `sample_prefix=8`; no invented I/O changes; timing incomparable |
+| Drift only on call 9 with both budgets set to 12 | One output drift; default budget 8 shows limited capture instead |
+| Generator / unfinished return vs a value | No output verdict; recorded inputs remain eligible |
+| Requested `output` with no recorded I/O | `gate.skipped=["output"]`; add `skipped` to the policy for exit 1 |
+| Mixed runtime in one cohort | `incomparable` even with enough samples; error counts and observed percentiles retained |
+| Both legacy without detected mismatch | `unverified`; preserve existing thresholds |
+| Repeated OTLP A,B → B,A, same input/output per key | no scored drift; no input-derived IDs |
+| Same reorder plus one changed result | exactly one output drift |
+| Indistinguishable retries | `unresolved` + warning, no scored I/O or node regression; target errors stay red |
 | 100 → 100 ms, identical fields | `unchanged`, `exact_match=true`, 0 ms, 0% |
 | 100 → 120 ms | `unchanged`, `exact_match=false`; equality at the boundary does not trigger |
 | 100 → 120.001 ms | `changed`, `latency_regressed`, +20.001 ms, +20.001% |
@@ -75,15 +122,15 @@ One stable ID, matched case, equivalent recorded inputs and successful outputs u
 | Parent A → B | `parents_changed`, remove A edge, add B edge |
 | Either side metadata only | no scored I/O, `LIMITED_CAPTURE`, no exact-match claim |
 | Edited helper never called | source edit only, no invented timing, `uncovered` fails |
-| Edited 2 lines; only 1 emits a line event | `1/2 lines hit`; `uncovered` fails |
+| Edited 2 observable lines; only 1 emits a line event | `1/2 lines hit`; `uncovered` fails |
 | Duplicate ID / unknown dependency / cycle in one run | Reject with `DUPLICATE_NODE_ID` / `MISSING_PARENT` / `CYCLE` |
 
-See [engine tests](../tests/engine/test_status.py) and [edit loop tests](../tests/integration/test_edit_loop.py) for executable criteria.
+See [execution scopes](../tests/integration/test_execution_scopes.py), [capture evidence](../tests/sdk/test_capture_evidence.py), [timing compatibility](../tests/engine/test_measurement.py), [OTLP alignment](../tests/integration/test_otel.py), [line presence](../tests/integration/test_hits.py), [engine tests](../tests/engine/test_status.py) and [edit loop tests](../tests/integration/test_edit_loop.py) for executable criteria.
 
 ## Determinism
 
 - Align on the union of stable node IDs. Sort nodes and edges by ID and pairs of IDs. No UUID, wall-clock or filesystem call occurs inside the diff engine.
-- Target missing → removed. Target failed → error. Base missing → added. Otherwise a change reason means changed; remaining rows are unchanged. Reasons are independent, so a failing newly inserted step is red with both facts present.
+- Target missing → removed. Target failed → error. Base missing → added. A position-only OTLP match, an uncertain parent alone, or incomplete I/O with no proven change → unresolved. Otherwise a change reason means changed; remaining rows are unchanged. Reasons are independent, so a failing newly inserted step is red with both facts present.
 - Compare direct predecessors, not ancestors. An inserted gateway changes its immediate downstream node, not every descendant. Show target edges first when the union contains a cycle. Add old edges in sorted order if they preserve acyclicity. Other edges have `layout=false`, remain in the report, and appear in the base view.
 - Compare JSON objects regardless of key order. Arrays are ordered and compared by index. Missing differs from null, booleans differ from numbers, numeric 1 equals 1.0. Operations describe edits relative to the original, not a sequential RFC 6902 patch. Line ranges are zero-based and half-open. Whitespace and line endings matter.
 - Failed results are not scored as normal output drift. Metadata-only runs have no comparable IO. A masked input cannot support an identical-input lead. Hiding a field never removes it from the raw report.
@@ -100,6 +147,9 @@ The engine accepts plain `{"nodes":[...],"meta":{...}}` objects. `compare` never
 ## 中文要点
 
 - 根节点允许多个；父级是直接依赖集合，不把整个祖先链塞进 ID。新增、跳过与报错分别记录，主状态按优先级唯一选取。
+- 采集模式、样本上限、运行环境或场景不一致时保留耗时实测值，不判定相对性能回退。按调用次数采样只比较有效前缀；截断、脱敏或不可序列化的字段不参与判定，完整的同级字段照常比较。未记录的返回值不是 `null`。
+- 同名 OTLP 调用优先依据稳定 ID、完整唯一输入与已对齐的上游。仅凭位置排列时显示「待核对」，相关边仍显示但不作拓扑变更结论。
+- 默认参数与装饰器在外层定义时求值，类体有独立执行帧。未调用函数不等于没执行定义；解释器未提供独立行事件的位置标为「未知」，不误判为未命中。
 - 相同输入但输出不同是排查线索，不代表已排除外部依赖、随机性或未采集的状态。上下游同时漂移也不自动等于因果关系。
 - 调用时间包含嵌套开销，禁止对各节点简单求和。分位数是描述统计，不等同于置信结论；应先核对样本数与错误数。
 - JSONL 行级规范之外，还要检查同一运行的元数据一致性、重复 ID、悬空父级、环和尾行计数。

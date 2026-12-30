@@ -3,12 +3,14 @@
  * Python is the reference CLI/CI engine. Cross-runtime tests check the public wire format.
  */
 import { diffLines, diffArrays } from 'diff'
-import type { CodeEdit } from './types'
+import { captureGaps, frameOnly, missingReturn } from './evidence'
+import type { CodeEdit, SourceSymbol } from './types'
 import type {
   Config,
   EdgeData,
   Item,
   Json,
+  Measurement,
   Meta,
   Op,
   Preview,
@@ -16,6 +18,7 @@ import type {
   Report,
   Stats,
   Timing,
+  TimingCheck,
 } from './types'
 
 type Identity = { schema_version: 1; type: string; version: string; case_id: string; run_id: string }
@@ -71,6 +74,141 @@ function checkJson(x: unknown, d = 0) {
   if (x && typeof x === 'object') for (const v of Object.values(x)) checkJson(v, d + 1)
 }
 
+const mode = ['collector', 'lines', 'io'] as const
+const runtime = ['implementation', 'python', 'platform', 'machine'] as const
+const stampSize = (s: Partial<Measurement>) =>
+  Object.keys(s).filter((k) => k !== 'io_limit' && k !== 'max_chars').length
+
+function validMeasurement(s: Measurement) {
+  if (
+    !s ||
+    !['sdk', 'settrace', 'settrace+monitoring'].includes(s.collector) ||
+    (s.lines && s.collector !== 'settrace') ||
+    typeof s.lines !== 'boolean' ||
+    typeof s.io !== 'boolean'
+  )
+    return false
+  if (
+    s.io_limit !== undefined &&
+    (!s.io || s.collector === 'sdk' || !positive(s.io_limit) || s.io_limit > 128)
+  )
+    return false
+  if (
+    s.max_chars !== undefined &&
+    (!s.io ||
+      s.collector !== 'sdk' ||
+      !positive(s.max_chars) ||
+      s.max_chars < 64 ||
+      s.max_chars > 1_000_000)
+  )
+    return false
+  const count = stampSize(s)
+  return (
+    count === mode.length ||
+    (count === mode.length + runtime.length &&
+      runtime.every((k) => typeof s[k] === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(s[k])))
+  )
+}
+
+// Keep the legacy signals and warning order in sync with engine/measurement.py.
+function checkTiming(runs: Run[]) {
+  const stamps = runs.map(({ meta, nodes }): Partial<Measurement> => {
+    if (meta.measurement) return meta.measurement
+    if (!nodes.some((n) => n.profile)) return {}
+    return {
+      collector: nodes.some((n) => n.profile?.hit_lines) ? 'settrace+monitoring' : 'settrace',
+      lines: nodes.some((n) => n.profile?.line_metrics.length),
+      io: nodes.some((n) => n.profile?.io_count),
+    }
+  })
+  const warnings: string[] = [],
+    differences: string[] = []
+  const sdk = stamps.filter((s) => s.collector === 'sdk' && s.io)
+  const budgets = new Set(sdk.flatMap((s) => (s.max_chars === undefined ? [] : [s.max_chars])))
+  for (const [fields, code] of [
+    [mode, 'CAPTURE_MODE_MISMATCH'],
+    [runtime, 'RUNTIME_MISMATCH'],
+  ] as const) {
+    const changed = fields.filter((k) => new Set(stamps.filter((s) => k in s).map((s) => s[k])).size > 1)
+    const limitDiff =
+      code === 'CAPTURE_MODE_MISMATCH' &&
+      new Set(stamps.filter((s) => s.io && s.collector !== 'sdk').map((s) => s.io_limit ?? 8)).size > 1
+    const budgetDiff = code === 'CAPTURE_MODE_MISMATCH' && budgets.size > 1
+    if (changed.length || limitDiff || budgetDiff) {
+      differences.push(...changed)
+      if (limitDiff) differences.push('io_limit')
+      if (budgetDiff) differences.push('max_chars')
+      warnings.push(code)
+    }
+  }
+  if (
+    (budgets.size && sdk.some((s) => s.max_chars === undefined)) ||
+    new Set(stamps.map(stampSize)).size > 1
+  )
+    warnings.push('MEASUREMENT_MISSING')
+  if (new Set(runs.map((r) => r.meta.case_id)).size > 1) {
+    differences.push('case_id')
+    warnings.push('CASE_MISMATCH')
+  }
+  const status: TimingCheck['status'] = warnings.length
+    ? 'incomparable'
+    : stamps[0].python
+      ? 'matched'
+      : 'unverified'
+  return { timing_check: { status, differences }, warnings }
+}
+
+function validGap(value: Json, pointer: string) {
+  if (typeof pointer !== 'string' || [...pointer].length > 1024) return false
+  if (pointer === '') return true
+  if (!pointer.startsWith('/') || /~(?![01])/.test(pointer)) return false
+  for (const part of pointer.split('/').slice(1)) {
+    const key = part.replaceAll('~1', '/').replaceAll('~0', '~')
+    if (Array.isArray(value)) {
+      if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= value.length) return false
+      value = value[Number(key)]
+    } else if (value && typeof value === 'object' && Object.hasOwn(value, key)) value = value[key]
+    else return false
+  }
+  return true
+}
+
+function validateGaps(n: RawNode) {
+  const gaps = n.capture_gaps
+  if (gaps === undefined) return
+  if (!gaps || typeof gaps !== 'object' || Array.isArray(gaps)) return fail('INVALID_CAPTURE_GAPS')
+  for (const [field, paths] of Object.entries(gaps)) {
+    if (
+      (field !== 'input' && field !== 'output') ||
+      !Array.isArray(paths) ||
+      !paths.length ||
+      paths.length > 16384 ||
+      new Set(paths).size !== paths.length ||
+      !paths.every((p) => validGap(n[field], p))
+    )
+      fail('INVALID_CAPTURE_GAPS')
+  }
+}
+
+const validScope = (scope: unknown) =>
+  scope === undefined || scope === 'module' || scope === 'class' || scope === 'function'
+
+function validBindings(s: SourceSymbol) {
+  if (s.bindings === undefined) return true
+  const available = new Set(s.lines.map((row) => row[0]))
+  return (
+    Array.isArray(s.bindings) &&
+    s.bindings.every(
+      (mark) =>
+        Array.isArray(mark) &&
+        mark.length === 3 &&
+        available.delete(mark[0]) &&
+        (mark[1] === 'definition' || mark[1] === 'decorator') &&
+        allowedId(mark[2]),
+    )
+  )
+}
+
 function read(text: string): Run {
   const lines = text.split(/\r?\n/)
   if (lines.at(-1) === '') lines.pop()
@@ -89,6 +227,9 @@ function read(text: string): Run {
   })
   const meta = rows.pop() as Run['meta']
   if (meta.type !== 'run_end') fail('INCOMPLETE_RUN')
+  // Raw OTLP exports require the Python pair importer; never score provisional ordinals.
+  if (meta.origin === 'otlp') fail('OTLP: use tracediff otel with the original exports')
+  if (meta.measurement !== undefined && !validMeasurement(meta.measurement)) fail('INVALID_MEASUREMENT')
   if (meta.node_count !== rows.length) fail('NODE_COUNT_MISMATCH')
   if (
     !goodTime(meta.duration_ms) ||
@@ -124,15 +265,21 @@ function read(text: string): Run {
     if (!has(n, 'input') || !has(n, 'output')) fail('MISSING_FIELD')
     if (n.tags !== undefined && (!n.tags || typeof n.tags !== 'object' || Array.isArray(n.tags)))
       fail('INVALID_TAGS')
+    validateGaps(n)
     const p = n.profile
     if (
       p !== undefined &&
       (!p ||
         !allowedId(p.file) ||
+        !validScope(p.scope) ||
         !allowedId(p.code_hash) ||
         ![p.calls, p.line, p.end_line].every(positive) ||
         p.end_line < p.line ||
         !natural(p.io_count) ||
+        (p.hit_lines !== undefined &&
+          (!Array.isArray(p.hit_lines) ||
+            !p.hit_lines.every((x, i, arr) => positive(x) && (!i || arr[i - 1] < x)) ||
+            p.line_metrics?.length)) ||
         (p.max_call !== undefined && (!positive(p.max_call) || p.max_call > p.calls)) ||
         (p.call_us !== undefined &&
           (!Array.isArray(p.call_us) ||
@@ -154,6 +301,17 @@ function read(text: string): Run {
         !p.intervals.every((x) => Array.isArray(x) && x.length === 2 && x.every(natural)))
     )
       fail('INVALID_PROFILE')
+    if (p?.unobservable_lines !== undefined) {
+      const observed = new Set(p.hit_lines ?? p.line_metrics.map((x) => x[0]))
+      if (
+        !Array.isArray(p.unobservable_lines) ||
+        !p.unobservable_lines.every(
+          (x, i, arr) =>
+            positive(x) && x >= p.line && x <= p.end_line && (!i || arr[i - 1] < x) && !observed.has(x),
+        )
+      )
+        fail('INVALID_PROFILE')
+    }
     if (
       n.source_index !== undefined &&
       (!Array.isArray(n.source_index) ||
@@ -164,6 +322,7 @@ function read(text: string): Run {
             allowedId(s.name) &&
             allowedId(s.file) &&
             allowedId(s.hash) &&
+            validScope(s.scope) &&
             positive(s.line) &&
             positive(s.end_line) &&
             s.end_line >= s.line &&
@@ -177,7 +336,8 @@ function read(text: string): Run {
                 x[0] <= s.end_line &&
                 allowedId(x[1]) &&
                 (x[2] === undefined || typeof x[2] === 'string'),
-            ),
+            ) &&
+            validBindings(s),
         ))
     )
       fail('INVALID_SOURCE')
@@ -215,13 +375,15 @@ function read(text: string): Run {
   return { meta, nodes: rows }
 }
 
-function timing(a: number | undefined, b: number | undefined, cfg: Config) {
+function timing(a: number | undefined, b: number | undefined, cfg: Config, comparable: boolean) {
   const bounds = { threshold_pct: cfg.threshold_pct, min_delta_ms: cfg.min_delta_ms }
   if (a == null || b == null)
     return { ...bounds, regressed: false, delta_ms: null, delta_pct: null, trend: 'unpaired' }
   const before = Math.round(a * 1000),
     delta = Math.round(b * 1000) - before
   const pct = before ? (delta * 100) / before : delta === 0 ? 0 : null
+  if (!comparable)
+    return { ...bounds, regressed: false, delta_ms: delta / 1000, delta_pct: pct, trend: 'incomparable' }
   const regressed =
     delta > Math.round(cfg.min_delta_ms * 1000) && (pct === null || pct > cfg.threshold_pct)
   const trend = !delta
@@ -267,7 +429,12 @@ function textChanges(a: string, b: string): NonNullable<Op['lines']> {
 }
 
 function io(a: RecordNode | null, b: RecordNode | null, cfg: Config): Item['io_diff'] {
-  const paired = !!(a && b && ![a, b].some((r) => r.capture_warnings?.includes('METADATA_ONLY')))
+  const paired = !!(
+    a &&
+    b &&
+    ![a, b].some((r) => frameOnly(r) || r.capture_warnings?.includes('METADATA_ONLY'))
+  )
+  const missing = paired && (missingReturn(a) || missingReturn(b))
   const hidden = new Set<string>()
   const filters = cfg.ignore.map((p) => p.split('/'))
   const result: Item['io_diff'] = {
@@ -279,14 +446,32 @@ function io(a: RecordNode | null, b: RecordNode | null, cfg: Config): Item['io_d
     input_truncated: false,
     output_truncated: false,
     comparable: paired,
+    output_comparable: paired && !missing && a?.status === 'ok' && b?.status === 'ok',
+    input_incomplete: false,
+    output_incomplete: missing,
   }
   if (!paired || !a || !b) return result
+  const budgets = [a, b]
+    .filter((n) => n.capture_warnings?.includes('SAMPLED_IO'))
+    .map((n) => n.profile?.io_count || 0)
+  if (budgets.length && Math.min(...budgets) > 0) result.sample_prefix = Math.min(...budgets)
   for (const field of ['input', 'output'] as const) {
-    if (field === 'output' && (a.status !== 'ok' || b.status !== 'ok')) continue
+    if (field === 'output' && !result.output_comparable) continue
+    const multi = (a.profile?.io_count || 0) > 1 || (b.profile?.io_count || 0) > 1
+    const gaps = new Set([a, b].flatMap((n) => captureGaps(n, field, multi, result.sample_prefix)))
+    if (gaps.size) {
+      if (field === 'input') {
+        result.comparable = false
+        result.input_incomplete = true
+      } else {
+        result.output_comparable = false
+        result.output_incomplete = true
+      }
+    }
     const ops: Op[] = []
     let truncated = false
     function walk(x: Json | undefined, y: Json | undefined, path: string) {
-      if (x === y || truncated) return
+      if (x === y || truncated || gaps.has(path)) return
       if (
         x !== null &&
         y !== null &&
@@ -322,9 +507,12 @@ function io(a: RecordNode | null, b: RecordNode | null, cfg: Config): Item['io_d
       if (typeof x === 'string' && typeof y === 'string') op.lines = textChanges(x, y)
       ops.push(op)
     }
-    const multi = (a.profile?.io_count || 0) > 1 || (b.profile?.io_count || 0) > 1
     const values = (n: RecordNode) => (multi && n.profile?.io_count === 1 ? [n[field]] : n[field])
-    walk(values(a), values(b), '')
+    const x = values(a),
+      y = values(b)
+    if (multi && result.sample_prefix && Array.isArray(x) && Array.isArray(y))
+      walk(x.slice(0, result.sample_prefix), y.slice(0, result.sample_prefix), '')
+    else walk(x, y, '')
     ops.sort((x, y) => cmp(x.path, y.path))
     if (field === 'input') {
       result.input_ops = ops
@@ -380,6 +568,8 @@ function graph(nodes: Item[]) {
 }
 
 function compare(base: Run, target: Run, config: Config) {
+  const { timing_check, warnings } = checkTiming([base, target])
+  const comparable = timing_check.status !== 'incomparable'
   const index = (r: Run) => new Map(r.nodes.map((n) => [n.node_id, n]))
   const left = index(base),
     right = index(target)
@@ -389,7 +579,7 @@ function compare(base: Run, target: Run, config: Config) {
       b = right.get(node_id) || null
     const parents_before = pred(a),
       parents_after = pred(b)
-    const latency = timing(a?.latency_ms, b?.latency_ms, config)
+    const latency = timing(a?.latency_ms, b?.latency_ms, config, comparable)
     const io_diff = io(a, b, config),
       reasons: string[] = []
     if (!a) reasons.push('node_added')
@@ -399,7 +589,11 @@ function compare(base: Run, target: Run, config: Config) {
       if (a.status === 'error' && b.status === 'ok') reasons.push('recovered')
       if (a.name !== b.name) reasons.push('renamed')
       if (a.profile && b.profile) {
-        if (a.profile.code_hash !== b.profile.code_hash) reasons.push('code_changed')
+        if (
+          (a.profile.scope !== undefined) === (b.profile.scope !== undefined) &&
+          a.profile.code_hash !== b.profile.code_hash
+        )
+          reasons.push('code_changed')
         if (a.profile.calls !== b.profile.calls) reasons.push('calls_changed')
       }
       if (JSON.stringify(parents_before) !== JSON.stringify(parents_after))
@@ -408,6 +602,7 @@ function compare(base: Run, target: Run, config: Config) {
       if (io_diff.output_changed) reasons.push('output_changed')
       if (latency.regressed) reasons.push('latency_regressed')
     }
+    const incomplete = io_diff.input_incomplete || io_diff.output_incomplete
     const status = !b
       ? 'removed'
       : b.status === 'error'
@@ -416,8 +611,11 @@ function compare(base: Run, target: Run, config: Config) {
           ? 'added'
           : reasons.length
             ? 'changed'
-            : 'unchanged'
+            : incomplete
+              ? 'unresolved'
+              : 'unchanged'
     const exact_match =
+      !incomplete &&
       !reasons.length &&
       !io_diff.ignored.length &&
       !a?.capture_warnings?.length &&
@@ -446,12 +644,18 @@ function compare(base: Run, target: Run, config: Config) {
   const code_changes: CodeEdit[] = []
   function hit(row: RecordNode | undefined, lines: number[]) {
     if (!row) return []
+    if (row.profile?.hit_lines) {
+      const seen = new Set(row.profile.hit_lines)
+      return lines.filter((line) => seen.has(line))
+    }
     const events = row.profile?.line_metrics
     if (!events?.length) return null
     const seen = new Set(events.map((x) => x[0]))
     return lines.filter((line) => seen.has(line))
   }
-  if (old.size && fresh.size)
+  const mixed = new Set([...old.values(), ...fresh.values()].map((s) => s.scope !== undefined)).size > 1
+  if (mixed) warnings.push('SOURCE_INDEX_MISMATCH')
+  if (!mixed && old.size && fresh.size)
     for (const key of [...new Set([...old.keys(), ...fresh.keys()])].sort()) {
       const prev = old.get(key),
         now = fresh.get(key),
@@ -459,28 +663,50 @@ function compare(base: Run, target: Run, config: Config) {
       if (prev?.hash === now?.hash) continue
       const l = prev?.lines || [],
         r = now?.lines || []
-      const blocks = diffArrays(
-        l.map((x) => x[1]),
-        r.map((x) => x[1]),
-        { maxEditLength: 2000 },
-      )
-      let i = 0,
-        j = 0
       const before: typeof l = [],
         after: typeof r = []
-      if (blocks)
-        for (const h of blocks) {
-          if (h.removed) before.push(...l.slice(i, i + h.count))
-          if (h.added) after.push(...r.slice(j, j + h.count))
-          if (!h.added) i += h.count
-          if (!h.removed) j += h.count
-        }
-      else {
-        for (const line of l) before.push(line)
-        for (const line of r) after.push(line)
+      const oldKeys = l.map((x) => x[1]),
+        newKeys = r.map((x) => x[1])
+      const counts = new Map<string, number>()
+      if (l.length === r.length) {
+        for (const key of oldKeys) counts.set(key, (counts.get(key) || 0) + 1)
+        for (const key of newKeys) counts.set(key, (counts.get(key) || 0) - 1)
       }
+      if (l.length === r.length && [...counts.values()].every((x) => !x)) {
+        for (let i = 0; i < l.length; i++) {
+          if (oldKeys[i] !== newKeys[i]) {
+            before.push(l[i])
+            after.push(r[i])
+          }
+        }
+      } else {
+        const blocks = diffArrays(oldKeys, newKeys, { maxEditLength: 2000 })
+        let i = 0,
+          j = 0
+        if (blocks)
+          for (const h of blocks) {
+            if (h.removed) before.push(...l.slice(i, i + h.count))
+            if (h.added) after.push(...r.slice(j, j + h.count))
+            if (!h.added) i += h.count
+            if (!h.removed) j += h.count
+          }
+        else {
+          for (const line of l) before.push(line)
+          for (const line of r) after.push(line)
+        }
+      }
+      const beforeNos = new Set(before.map((x) => x[0])),
+        afterNos = new Set(after.map((x) => x[0]))
+      const bindings_before = prev?.bindings?.filter((x) => beforeNos.has(x[0]))
+      const bindings_after = now?.bindings?.filter((x) => afterNos.has(x[0]))
+      const unknown_before = left.get(key)?.profile?.unobservable_lines?.filter((n) => beforeNos.has(n))
+      const unknown_after = right.get(key)?.profile?.unobservable_lines?.filter((n) => afterNos.has(n))
       code_changes.push({
         node_id: key,
+        ...(bindings_before?.length ? { bindings_before } : {}),
+        ...(bindings_after?.length ? { bindings_after } : {}),
+        ...(unknown_before?.length ? { unknown_before } : {}),
+        ...(unknown_after?.length ? { unknown_after } : {}),
         name: rec.name,
         file: rec.file,
         kind: !prev ? 'added' : !now ? 'removed' : 'edited',
@@ -504,8 +730,11 @@ function compare(base: Run, target: Run, config: Config) {
     code_changes: code_changes.length,
     total_base_ms: a.duration_ms,
     total_target_ms: b.duration_ms,
-    ...timing(a.duration_ms, b.duration_ms, config),
+    ...timing(a.duration_ms, b.duration_ms, config, comparable),
     unchanged: 0,
+    unresolved: 0,
+    ambiguous: 0,
+    unscored_edges: 0,
     changed: 0,
     error: 0,
     added: 0,
@@ -537,6 +766,7 @@ function compare(base: Run, target: Run, config: Config) {
       const parents = n.topology.parents_after.filter((p) => drifts.has(p))
       if (parents.length) diagnostics.upstream_drift.push({ node_id: n.node_id, parents })
     } else if (
+      n.io_diff.comparable &&
       !n.io_diff.ignored.some((p) => p === '/input' || p.startsWith('/input/')) &&
       [n.base, n.target].every(
         (r) =>
@@ -549,12 +779,14 @@ function compare(base: Run, target: Run, config: Config) {
       diagnostics.same_input_drift.push(n.node_id)
     }
   }
-  const warnings: string[] = []
-  if (a.case_id !== b.case_id) warnings.push('CASE_MISMATCH')
   if (edges.some((e) => !e.layout)) warnings.push('HISTORICAL_CYCLE')
   if (nodes.some((n) => n.io_diff.input_truncated || n.io_diff.output_truncated))
     warnings.push('OPS_TRUNCATED')
-  if ([...base.nodes, ...target.nodes].some((n) => n.capture_warnings?.length))
+  if (
+    [...base.nodes, ...target.nodes].some(
+      (n) => n.capture_warnings?.length || n.capture_gaps?.input || n.capture_gaps?.output,
+    )
+  )
     warnings.push('LIMITED_CAPTURE')
   if (b.status === 'error') warnings.push('TARGET_RUN_FAILED')
   return {
@@ -567,25 +799,29 @@ function compare(base: Run, target: Run, config: Config) {
     nodes,
     edges,
     warnings,
+    timing_check,
     diagnostics,
   }
 }
 
-function metrics(a: Stats, b: Stats, config: Config) {
-  const p = (key: 'p50' | 'p95'): Timing => timing(a[key] ?? undefined, b[key] ?? undefined, config)
+function metrics(a: Stats, b: Stats, config: Config, comparable: boolean) {
+  const p = (key: 'p50' | 'p95'): Timing =>
+    timing(a[key] ?? undefined, b[key] ?? undefined, config, comparable)
   const p50 = p('p50'),
     p95 = p('p95')
   const signal = !a.n
     ? 'added'
     : !b.n
       ? 'removed'
-      : Math.min(a.n, b.n) < 5
-        ? 'insufficient'
-        : p50.regressed && p95.regressed
-          ? 'regression'
-          : p50.regressed || p95.regressed
-            ? 'watch'
-            : 'stable'
+      : !comparable
+        ? 'incomparable'
+        : Math.min(a.n, b.n) < 5
+          ? 'insufficient'
+          : p50.regressed && p95.regressed
+            ? 'regression'
+            : p50.regressed || p95.regressed
+              ? 'watch'
+              : 'stable'
   return { base: a, target: b, p50, p95, signal }
 }
 
@@ -597,6 +833,8 @@ function trends(q: URLSearchParams, cfg: Config) {
   const a = pick('base'),
     b = pick('target')
   if (!a.length || !b.length) fail('NO_SAMPLES')
+  const { timing_check, warnings } = checkTiming([...a, ...b])
+  const comparable = timing_check.status !== 'incomparable'
   const index = new Map([...a, ...b].flatMap((r) => r.nodes.map((n) => [n.node_id, n.name] as const)))
   const stats = (items: Run[], key?: string): Stats => {
     const data = items.flatMap((r) =>
@@ -617,11 +855,13 @@ function trends(q: URLSearchParams, cfg: Config) {
     min_samples: 5,
     threshold_pct: cfg.threshold_pct,
     min_delta_ms: cfg.min_delta_ms,
-    overall: metrics(stats(a), stats(b), cfg),
+    timing_check,
+    warnings,
+    overall: metrics(stats(a), stats(b), cfg, comparable),
     nodes: [...index.keys()].sort().map((node_id) => ({
       node_id,
       name: index.get(node_id),
-      ...metrics(stats(a, node_id), stats(b, node_id), cfg),
+      ...metrics(stats(a, node_id), stats(b, node_id), cfg, comparable),
     })),
   }
 }
