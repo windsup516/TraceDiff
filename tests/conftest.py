@@ -62,8 +62,6 @@ def pair(node, run):
             version="v2",
             run_id="run_b",
         )
-        return next(
-            n for n in compare(a, b, **config)["nodes"] if n["node_id"] == "router"
-        )
+        return next(n for n in compare(a, b, **config)["nodes"] if n["node_id"] == "router")
 
     return make

@@ -46,9 +46,7 @@ def test_latency(pair, base, target, threshold, status, delta, pct, trend):
         pytest.param(True, True, {}, FAIL, "error", ["execution_error"], id="D11"),
         pytest.param(True, True, FAIL, {}, "changed", ["recovered"], id="D12"),
         pytest.param(True, True, FAIL, FAIL, "error", ["execution_error"], id="D13"),
-        pytest.param(
-            False, True, {}, FAIL, "error", ["node_added", "execution_error"], id="D14"
-        ),
+        pytest.param(False, True, {}, FAIL, "error", ["node_added", "execution_error"], id="D14"),
         pytest.param(True, False, FAIL, {}, "removed", ["node_removed"], id="D15"),
         pytest.param(True, True, {}, {"name": "New"}, "changed", ["renamed"], id="D19"),
     ],

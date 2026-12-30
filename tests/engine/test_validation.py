@@ -18,7 +18,7 @@ import pytest
     ids=lambda x: x,
 )
 def test_bad_data(case, code, node, run, tmp_path):
-    from tracediff.engine import compare, TraceError
+    from tracediff.engine import TraceError, compare
     from tracediff.storage import load_run
 
     n = node("A", None)

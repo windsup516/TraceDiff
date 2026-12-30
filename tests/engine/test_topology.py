@@ -34,9 +34,7 @@ import pytest
         ),
         pytest.param("A AB", "A AB AC", {"C": "added"}, ["AC"], [], id="T06"),
         pytest.param("A B ABC", "A B BAC", {}, [], [], id="T07"),
-        pytest.param(
-            "A AB", "B BA", {"A": "changed", "B": "changed"}, ["BA"], ["AB"], id="T08"
-        ),
+        pytest.param("A AB", "B BA", {"A": "changed", "B": "changed"}, ["BA"], ["AB"], id="T08"),
         pytest.param("A B", "A B", {}, [], [], id="T09"),
     ],
 )
@@ -78,7 +76,7 @@ def test_topology(node, run, left, right, changed, added, removed):
     ],
 )
 def test_invalid_graph(node, run, spec, code):
-    from tracediff.engine import compare, TraceError
+    from tracediff.engine import TraceError, compare
 
     with pytest.raises(TraceError) as exc:
         compare(run(), run(*(node(s[1], s[0]) for s in spec.split())))
