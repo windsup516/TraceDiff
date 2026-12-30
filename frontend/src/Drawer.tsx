@@ -1,0 +1,164 @@
+import { useMemo,useState,type ReactNode } from 'react'
+import { ArrowRight, ChevronRight, EyeOff, ListTree, TriangleAlert } from 'lucide-react'
+import { diffWordsWithSpace } from 'diff'
+import { Badge,CopyButton,Delta,displayName,Modal,num,reason,useT } from './core'
+import type {Field,Item,Json,Op,Report,Side,Tab} from './types'
+
+type Row={left?:string;right?:string;path:string;changed?:boolean;hint?:string}
+type Value=Json|undefined
+const isObject=(v:Value):v is Record<string,Json>=>v!==null&&typeof v==='object'&&!Array.isArray(v)
+const ptr=(k:string)=>k.replaceAll('~','~0').replaceAll('/','~1')
+const pretty=(v:Value)=>JSON.stringify(v,null,2)??''
+const sides=['base','target'] as const
+const split=(s:string)=>s.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g)??[]
+function textRows(op:Op):Row[]{
+  const left=split(String(op.before)),right=split(String(op.after))
+  const rows:Row[]=[]
+  for(const l of op.lines||[]){
+    const [i,j]=l.base,[k,m]=l.target
+    for(let offset=0;offset<Math.max(j-i,m-k);offset++){
+      const a=i+offset<j?left[i+offset]:undefined
+      const b=k+offset<m?right[k+offset]:undefined
+      const line=(value:string|undefined)=>value?.replace(/\r\n$|\n$|\r$/,end=>a?.trimEnd()===b?.trimEnd()&&a!==b?end.replace('\r','␍').replace('\n','↵'):'')
+      rows.push({left:line(a),right:line(b),path:op.path,changed:l.op!=='equal'})
+      if(rows.length>3000)return rows
+    }
+  }
+  return rows
+}
+function buildRows(a:Value,b:Value,edits:Op[]):Row[]{
+  const ops=new Map(edits.map(op=>[op.path,op]))
+  const out:Row[]=[]
+  const walk=(l:Value,r:Value,path:string,depth:number,key?:string,lastL=true,lastR=true)=>{
+    if(out.length>3000)return
+    const pad='  '.repeat(depth)
+    const prefix=pad+(key===undefined?'':JSON.stringify(key)+': ')
+    const suffixL=lastL?'':',',suffixR=lastR?'':','
+    const op=ops.get(path)
+    if(typeof l==='string'&&typeof r==='string'&&op?.lines&&depth===0){
+      out.push(...textRows(op))
+    }else if((isObject(l)&&isObject(r))||(Array.isArray(l)&&Array.isArray(r))){
+      const array=Array.isArray(l),start=array?'[':'{',end=array?']':'}'
+      const keys=Array.from(new Set([...Object.keys(l),...Object.keys(r)]))
+      if(!array)keys.sort()
+      out.push({left:prefix+start,right:prefix+start,path})
+      const kl=keys.filter(k=>Object.hasOwn(l,k)).at(-1),kr=keys.filter(k=>Object.hasOwn(r,k)).at(-1)
+      for(const k of keys){
+        const val=(v:Json)=>Object.hasOwn(v as object,k)?(v as Record<string,Json>)[k]:undefined
+        walk(val(l),val(r),path+'/'+ptr(k),depth+1,array?undefined:k,k===kl,k===kr)
+        if(out.length>3000)break
+      }
+      out.push({left:pad+end+suffixL,right:pad+end+suffixR,path})
+    }else{
+      const format=(v:Value,end:string)=>v===undefined?[]:(prefix+pretty(v).replaceAll('\n','\n'+pad)+end).split('\n')
+      const al=format(l,suffixL),ar=format(r,suffixR)
+      for(let i=0;i<Math.max(al.length,ar.length)&&out.length<=3000;i++){
+        out.push({left:al[i],right:ar[i],path,changed:!!op||a===undefined||b===undefined})
+      }
+    }
+  }
+  walk(a,b,'',0)
+  return out
+}
+function inline(left:string|undefined,right:string|undefined,changed:boolean|undefined){
+  if(!changed||!left||!right||left.length+right.length>2000)return [left,right]
+  const changes=diffWordsWithSpace(left,right)
+  const side=(before:boolean)=>changes.map((part,i)=>{
+    if(before?part.added:part.removed)return null
+    return part.added||part.removed?<mark key={i}>{part.value}</mark>:part.value
+  })
+  return [side(true),side(false)]
+}
+function CodeDiff({item,field,toggleIgnore}:{item:Item;field:Field;toggleIgnore:(p:string)=>void}){
+  const t=useT()
+  const [only,setOnly]=useState(false)
+  const ops=item.io_diff[field+'_ops' as 'input_ops'|'output_ops']
+  const left=item.base?.[field],right=item.target?.[field]
+  const lines=useMemo(()=>{
+    let l=0,r=0
+    return buildRows(left,right,ops).map(row=>({...row,numL:row.left!==undefined?++l:null,numR:row.right!==undefined?++r:null}))
+  },[left,right,ops])
+  const both=!!(item.base&&item.target)
+  const hidden=lines.length>3000
+  const ignored=item.io_diff.ignored.filter(p=>p==='/'+field||p.startsWith('/'+field+'/'))
+  const notComparable=field==='output'&&!!(item.base?.error||item.target?.error)
+  const visible=(only?lines.filter(row=>row.changed):lines).slice(0,3000)
+  return <>
+    <div className="diff-top">
+      <span>{!both?t('仅单侧有记录','One run only'):notComparable?t('执行失败，跳过输出判定','Failed call: output not scored'):
+        ops.length?t(ops.length+' 处变化',ops.length+' edits'):t('没有计入差异的字段','No scored changes')}</span>
+      {!!ops.length&&<label className="inline-flex items-center gap-2"><input type="checkbox" checked={only} onChange={e=>setOnly(e.target.checked)}/>{t('仅显示变化','Changes only')}</label>}
+    </div>
+    <div className="diff-code">
+      <div className="pair-head">{sides.map(side=><div key={side}><strong>{side==='base'?t('基准','Base'):t('目标','Target')}</strong>
+        {item[side]&&<CopyButton value={pretty(item[side]![field])}/>}</div>)}</div>
+      <div className="code-body">
+        {visible.map((row,i)=>{
+          const [a,b]=inline(row.left,row.right,row.changed)
+          return <div className={'code-line '+(row.changed?'edits':'')} key={i} title={row.path||'/'}>
+            <div className={row.numL===null?'absent':'left'}><i>{row.numL}{row.changed&&row.numL!==null?' −':''}</i><code>{a}</code></div>
+            <div className={row.numR===null?'absent':'right'}><i>{row.numR}{row.changed&&row.numR!==null?' +':''}</i><code>{b}</code></div>
+          </div>
+        })}
+      </div>
+    </div>
+    {hidden&&<p>{t('界面最多展示 3,000 行，复制或导出 JSON 可查看完整数据。','Showing up to 3,000 lines. Copy or export JSON to inspect the full payload.')}</p>}
+    {ops.length>0&&<div className="ops">
+      <h3><ListTree size={16}/>{t('变更路径','Changed paths')}</h3>
+      {ops.slice(0,60).map(op=><div key={op.path} className="op">
+        <span>{op.op}</span><code>{'/'+field+op.path}</code>
+        <button className="btn quiet small-btn" onClick={()=>toggleIgnore('/'+field+op.path)}><EyeOff size={13}/>{t('忽略','Ignore')}</button>
+      </div>)}
+    </div>}
+    {ignored.length>0&&<p>{t('已按规则忽略，原始值仍可见：','Ignored by rules; raw values remain visible: ')}{ignored.slice(0,10).join(', ')}</p>}
+  </>
+}
+
+export function Details({item,diff,initial,close,select,ignore}:{item:Item;diff:Report;initial?:Tab;close:()=>void;select:(n:Item)=>void;ignore:(p:string)=>void}){
+  const t=useT()
+  const [tab,setTab]=useState<Tab>(initial||((item.target?.error||item.base?.error)?'error':
+    item.io_diff.input_changed&&!item.io_diff.output_changed?'input':
+    item.reasons.includes('parents_changed')&&!item.io_diff.output_changed?'topology':'output'))
+  const tabs:Record<Tab,string>={input:t('输入','Input'),output:t('输出','Output'),topology:t('拓扑','Topology'),error:t('异常栈','Error')}
+  const captured=[...new Set([...(item.base?.capture_warnings||[]),...(item.target?.capture_warnings||[])])]
+  function sideCards(make:(side:Side)=>ReactNode){
+    return <div className="side-cards">{sides.map(side=><section key={side}>
+      <h3>{side==='base'?t('基准','Base'):t('目标','Target')} · {diff[side==='base'?'base_run':'target_run'].version}</h3>
+      {item[side]?make(side):<p>{t('此次未执行','Not observed')}</p>}
+    </section>)}</div>
+  }
+  return <Modal drawer title={displayName(item,t)} onClose={close}>
+    <div className="detail-summary">
+      <div className="flex items-center gap-3 flex-wrap">
+        <Badge state={item.status}/><code>{item.node_id}</code>
+        <span className="subtle">{item.reasons.map(x=>reason(x,t)).join(' · ')}</span>
+      </div>
+      <div className="detail-time"><span>{diff.base_run.version}</span><strong>{num(item.base?.latency_ms)} ms</strong><ArrowRight size={18}/><span>{diff.target_run.version}</span><strong>{num(item.target?.latency_ms)} ms</strong><Delta time={item.latency}/></div>
+      {captured.length>0&&<div className="warning-text">{t('有限采集','Limited capture')}: {captured.join(', ')}</div>}
+    </div>
+    <div className="detail-tabs">{(Object.keys(tabs) as Tab[]).map(k=>{
+      const count=k==='input'?item.io_diff.input_ops.length:k==='output'?item.io_diff.output_ops.length:k==='error'?Number(!!item.base?.error)+Number(!!item.target?.error):0
+      return <button key={k} aria-pressed={tab===k} onClick={()=>setTab(k)}>{tabs[k]}{count>0&&<span className="count">{count}</span>}</button>
+    })}</div>
+    <div className="dialog-body detail-body">
+      {(tab==='input'||tab==='output')&&<CodeDiff key={tab} item={item} field={tab} toggleIgnore={ignore}/>}
+      {tab==='error'&&sideCards(side=>{
+        const err=item[side]?.error
+        return err?<div className="error-block"><h4><TriangleAlert size={16}/>{err.type}</h4><p>{err.message}</p><pre>{err.stack}</pre><CopyButton value={err.stack}/></div>:<p>{t('未记录异常','No error recorded')}</p>
+      })}
+      {tab==='topology'&&sideCards(side=>{
+        const raw=item[side]!
+        const keys=(n:Item)=>side==='base'?n.topology.parents_before:n.topology.parents_after
+        const groups=[{label:t('直接上游','Parents'),ids:keys(item)},{label:t('直接下游','Children'),ids:diff.nodes.filter(n=>keys(n).includes(item.node_id)).map(n=>n.node_id)}]
+        return <>
+          <p>{raw.name} · +{num(raw.start_us/1000)} ms</p>
+          {groups.map(g=><div key={g.label} className="relations"><h4>{g.label}</h4>{!g.ids.length&&<p>—</p>}{g.ids.map(id=>{
+            const n=diff.nodes.find(n=>n.node_id===id)!
+            return <button key={id} onClick={()=>select(n)}>{displayName(n,t)}<ChevronRight size={14}/></button>
+          })}</div>)}
+          {!!Object.keys(raw.tags||{}).length&&<pre>{pretty(raw.tags!)}</pre>}
+        </>
+      })}
+    </div>
+  </Modal>
+}
