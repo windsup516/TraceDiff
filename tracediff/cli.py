@@ -10,6 +10,7 @@ from pathlib import Path
 from . import TraceError, __version__, compare, load_run, trends
 from .report import gate, report
 from .storage.repository import Catalog
+from .suite import DEFAULT_SUITE_GATE, format_suite, suite
 
 
 def parser():
@@ -30,6 +31,10 @@ def parser():
     for cmd, help_text in (
         ("list", "List completed runs"),
         ("diff", "Compare run IDs or JSONL paths"),
+        (
+            "suite",
+            "Check the latest matching run per case; fail on missing,error,output,warning by default",
+        ),
         ("trends", "Compare repeated runs of two versions for one case"),
     ):
         p = subs.add_parser(cmd, help=help_text)
@@ -43,8 +48,8 @@ def parser():
         )
         if cmd == "list":
             continue
-        p.add_argument("base", help="Version" if cmd == "trends" else "Run ID or path")
-        p.add_argument("target", help="Version" if cmd == "trends" else "Run ID or path")
+        p.add_argument("base", help="Version" if cmd != "diff" else "Run ID or path")
+        p.add_argument("target", help="Version" if cmd != "diff" else "Run ID or path")
         p.add_argument(
             "--threshold",
             type=float,
@@ -59,8 +64,9 @@ def parser():
         )
         p.add_argument(
             "--fail-on",
-            default="",
+            default=DEFAULT_SUITE_GATE if cmd == "suite" else "",
             help="Comma-separated: "
+            + ("missing,new," if cmd == "suite" else "")
             + (
                 "regression,watch,insufficient,error"
                 if cmd == "trends"
@@ -119,6 +125,22 @@ def _run(args):
                 print(issue["code"], issue.get("file", issue.get("id")), file=sys.stderr)
         return 0
     config = {"threshold_pct": args.threshold, "min_delta_ms": args.min_delta_ms}
+    if args.cmd == "suite":
+        result = suite(
+            store,
+            args.base,
+            args.target,
+            fail_on=args.fail_on,
+            max_total_ms=args.max_total_ms,
+            ignore=args.ignore,
+            **config,
+        )
+        print(
+            json.dumps(result, ensure_ascii=False, indent=2)
+            if args.format == "json"
+            else format_suite(result, args.format == "markdown")
+        )
+        return int(bool(result["failed"]))
     if args.cmd == "diff":
 
         def resolve(key):

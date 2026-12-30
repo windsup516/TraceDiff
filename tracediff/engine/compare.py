@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
+from .diagnostics import diagnose
 from .io_diff import diff_io, ignore_paths
 from .latency import latency
 from .topology import merge_edges
@@ -53,7 +54,10 @@ def _node(a, b, config):
         "node_id": row["node_id"],
         "name": row["name"],
         "status": status,
-        "exact_match": not (reasons or io["ignored"]) and time["trend"] == "equal",
+        "exact_match": not (
+            reasons or io["ignored"] or any(n.get("capture_warnings") for n in (a, b) if n)
+        )
+        and time["trend"] == "equal",
         "reasons": reasons,
         "base": a,
         "target": b,
@@ -115,4 +119,5 @@ def compare(
         "nodes": nodes,
         "edges": edges,
         "warnings": warnings,
+        "diagnostics": diagnose(nodes),
     }

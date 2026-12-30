@@ -103,6 +103,9 @@ def validate_node(n: dict) -> None:
     check_ms(n.get("latency_ms"))
     if type(n.get("start_us")) is not int or not 0 <= n["start_us"] <= 10**18:
         raise TraceError("INVALID_START")
+    notes = n.get("capture_warnings", [])
+    if not isinstance(notes, list) or not all(_label(x) for x in notes):
+        raise TraceError("INVALID_CAPTURE_WARNINGS")
     if not isinstance(n.get("tags", {}), dict):
         raise TraceError("INVALID_TAGS")
     if n["parent_id"] is not None and not _label(n["parent_id"]):

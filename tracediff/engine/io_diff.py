@@ -64,10 +64,13 @@ def _edits(a, b, path=""):
 def diff_io(base: dict | None, target: dict | None, ignore: list[str]) -> dict:
     ignored = set()
     filters = [p.split("/") for p in ignore]
-    result = {}
+    comparable = bool(base and target) and not any(
+        "METADATA_ONLY" in row.get("capture_warnings", []) for row in (base, target)
+    )
+    result = {"comparable": comparable}
     for field in ("input", "output"):
         ops = []
-        paired = bool(base and target)
+        paired = comparable
         if field == "output" and paired:
             paired = base["status"] == target["status"] == "ok"
         result[field + "_truncated"] = False
