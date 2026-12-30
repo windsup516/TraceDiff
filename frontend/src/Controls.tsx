@@ -160,7 +160,7 @@ function Picker({
           <GitBranch size={16} />
           <span className="pick-label">{label}</span>
           <strong className="truncate">{value?.version || '—'}</strong>
-          {value && (
+          {value && value.run_id !== value.version && (
             <code className="truncate" title={value.run_id}>
               {clipId(value.run_id)}
             </code>
@@ -447,7 +447,12 @@ export function ExportMenu({ report }: { report: Report }) {
             <FileJson size={17} />
             <div>
               JSON
-              <small>{t('含完整 IO，分享前请检查', 'Includes raw I/O. Review before sharing.')}</small>
+              <small>
+                {t(
+                  '可能含 IO、源码和错误栈，请先检查',
+                  'May include I/O, source and errors. Review first.',
+                )}
+              </small>
             </div>
           </button>
         </>
@@ -485,8 +490,8 @@ export function ImportModal({
       <div className="dialog-body stack">
         <p>
           {t(
-            '选择 TraceDiff 采集的完整运行记录。仅交给本机服务在内存中比较，不写入磁盘。',
-            'Choose complete TraceDiff runs. They are compared in memory by your loopback server, not saved.',
+            '选择两份 TraceDiff JSONL 记录。只在当前设备上对比，不上传到云端，也不留存文件。',
+            'Choose two complete TraceDiff JSONL files. Compared in memory on this device, never uploaded to a cloud service or saved.',
           )}
         </p>
         <div className="form-grid">
@@ -547,46 +552,97 @@ for v in ("v1", "v2"):
 export function HelpModal({ close }: { close: () => void }) {
   const t = useT()
   const sample = snippet(t)
+  const offline = import.meta.env.MODE === 'standalone'
+  const watch = offline
+    ? 'python3 TraceDiff-0.2.0.pyz watch --lines main.py'
+    : 'python3 -m tracediff watch --lines main.py'
   return (
     <Modal title={t('接入自己的项目', 'Connect your project')} onClose={close} wide>
       <div className="dialog-body stack">
         <h3>
           <CodeXml size={17} />
-          {t('1. 采集两个版本', '1. Capture two versions')}
+          {t('普通 Python 项目 · 无需改代码', 'Plain Python project · no code changes')}
         </h3>
         <p>
+          {offline ? (
+            <>
+              <a
+                href="https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz"
+                target="_blank"
+                rel="noreferrer"
+              >
+                {t('下载单文件分析器', 'Download the portable profiler')}
+              </a>
+              {t(
+                '，放到项目目录，用项目的 Python 3.10+ 运行：',
+                ' into your project folder. Run with the project’s Python 3.10+:',
+              )}
+            </>
+          ) : (
+            t(
+              '在仓库根目录运行，或先安装 TraceDiff。',
+              'Run from the repository or install TraceDiff first.',
+            )
+          )}{' '}
           {t(
-            '从仓库根目录安装，或直接在根目录运行 Python 示例。跨版本保持 node_id 稳定，每次运行内唯一。',
-            'Install from the repository root, or run the Python example there. Keep each node_id stable across versions, unique within a run.',
+            '把 main.py 换成脚本路径。每次保存都会实际重跑脚本，请选择可以反复执行的测试入口。',
+            'Replace main.py with a trusted, repeatable script. Every save executes it again.',
           )}
         </p>
         <div className="sample">
-          <CopyButton value={sample.split('\n').slice(4).join('\n')} />
-          <pre>{sample}</pre>
-        </div>
-        <h3>
-          <BookOpen size={17} />
-          {t('2. 在运行示例的目录启动', '2. In the same working directory')}
-        </h3>
-        <div className="sample">
-          <pre>python3 example.py{'\n'}python3 -m tracediff serve --port 8766</pre>
+          <CopyButton value={watch} />
+          <pre>{watch}</pre>
         </div>
         <p>
           {t(
-            '记录保存在 .tracediff/traces/。也可直接导入两份 JSONL。敏感业务建议设 TRACEDIFF_CAPTURE=metadata，跳过 IO、标签和异常正文。',
-            'Files live in .tracediff/traces/. Or import two JSONL files. For sensitive workloads use TRACEDIFF_CAPTURE=metadata to omit I/O, tags and error text.',
+            '首次运行记录基准。默认不存源码和参数；在脚本名前加 --source 或 --io 可记录源码片段或输入输出样本。不想自动重跑就把 watch 改成 run。',
+            'The first run is the baseline. Add --source or --io before the script to include source snippets or I/O samples. Use run instead of watch for one execution.',
           )}
         </p>
-        <h3>
-          <AlertTriangle size={17} />
-          {t('3. 把回退检查接进 CI', '3. Fail a CI check')}
-        </h3>
-        <div className="sample">
-          <pre>
-            python3 -m tracediff diff base.jsonl target.jsonl{' \\\n'} --fail-on error,latency,output
-            --min-delta-ms 2
-          </pre>
-        </div>
+        <details>
+          <summary>
+            {t('需要自定义节点？展开 Python SDK 与 CI 示例', 'Custom nodes? Python SDK and CI examples')}
+          </summary>
+          <div className="stack mt-4">
+            <h3>
+              <CodeXml size={17} />
+              {t('1. 采集两个版本', '1. Capture two versions')}
+            </h3>
+            <p>
+              {t(
+                '从仓库根目录安装，或直接在根目录运行 Python 示例。跨版本保持 node_id 稳定，每次运行内唯一。',
+                'Install from the repository root, or run the Python example there. Keep each node_id stable across versions, unique within a run.',
+              )}
+            </p>
+            <div className="sample">
+              <CopyButton value={sample.split('\n').slice(4).join('\n')} />
+              <pre>{sample}</pre>
+            </div>
+            <h3>
+              <BookOpen size={17} />
+              {t('2. 在运行示例的目录启动', '2. In the same working directory')}
+            </h3>
+            <div className="sample">
+              <pre>python3 example.py{'\n'}python3 -m tracediff serve --port 8766</pre>
+            </div>
+            <p>
+              {t(
+                '记录保存在 .tracediff/traces/。也可直接导入两份 JSONL。敏感业务建议设 TRACEDIFF_CAPTURE=metadata，跳过 IO、标签和异常正文。',
+                'Files live in .tracediff/traces/. Or import two JSONL files. For sensitive workloads use TRACEDIFF_CAPTURE=metadata to omit I/O, tags and error text.',
+              )}
+            </p>
+            <h3>
+              <AlertTriangle size={17} />
+              {t('3. 把回退检查接进 CI', '3. Fail a CI check')}
+            </h3>
+            <div className="sample">
+              <pre>
+                python3 -m tracediff diff base.jsonl target.jsonl{' \\\n'} --fail-on error,latency,output
+                --min-delta-ms 2
+              </pre>
+            </div>
+          </div>
+        </details>
       </div>
     </Modal>
   )

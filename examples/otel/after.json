@@ -1,0 +1,120 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "delivery"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "delivery.example"
+          },
+          "spans": [
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "0000000000000021",
+              "name": "Delivery estimate",
+              "kind": 1,
+              "startTimeUnixNano": "1780510120000000000",
+              "endTimeUnixNano": "1780510120115000000",
+              "attributes": [
+                {
+                  "key": "tracediff.node_id",
+                  "value": {
+                    "stringValue": "estimate"
+                  }
+                },
+                {
+                  "key": "tracediff.input",
+                  "value": {
+                    "stringValue": "{\"from\":\"A\",\"to\":\"Z\"}"
+                  }
+                },
+                {
+                  "key": "tracediff.output",
+                  "value": {
+                    "stringValue": "{\"distance_m\":3620}"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "0000000000000023",
+              "parentSpanId": "0000000000000021",
+              "name": "Check road closures",
+              "kind": 1,
+              "startTimeUnixNano": "1780510120004000000",
+              "endTimeUnixNano": "1780510120007000000",
+              "attributes": [
+                {
+                  "key": "tracediff.node_id",
+                  "value": {
+                    "stringValue": "closures"
+                  }
+                },
+                {
+                  "key": "tracediff.input",
+                  "value": {
+                    "stringValue": "{\"from\":\"A\",\"to\":\"Z\"}"
+                  }
+                },
+                {
+                  "key": "tracediff.output",
+                  "value": {
+                    "stringValue": "{\"closed\":[\"B-C\"]}"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "0000000000000022",
+              "parentSpanId": "0000000000000021",
+              "name": "Compute route",
+              "kind": 1,
+              "startTimeUnixNano": "1780510120010000000",
+              "endTimeUnixNano": "1780510120042000000",
+              "attributes": [
+                {
+                  "key": "tracediff.node_id",
+                  "value": {
+                    "stringValue": "route"
+                  }
+                },
+                {
+                  "key": "tracediff.input",
+                  "value": {
+                    "stringValue": "{\"from\":\"A\",\"to\":\"Z\"}"
+                  }
+                },
+                {
+                  "key": "tracediff.output",
+                  "value": {
+                    "stringValue": "{\"distance_m\":3620}"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

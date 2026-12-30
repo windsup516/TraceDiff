@@ -1,6 +1,11 @@
 import type { Config, Preview, Report } from './types'
 
 export async function request<T>(url: string, signal?: AbortSignal, body?: Preview): Promise<T> {
+  if (import.meta.env.MODE === 'standalone') {
+    const { localRequest } = await import('./standalone')
+    signal?.throwIfAborted()
+    return localRequest(url, body) as T
+  }
   const response = await fetch(url, {
     signal,
     ...(body
@@ -41,6 +46,7 @@ export function download(name: string, data: string, type = 'text/plain') {
 const esc = (s: string) => s.replace(/[\\|<>@&\x60\[\]\(\)!*_]/g, (x) => '&#' + x.charCodeAt(0) + ';')
 export function markdown(diff: Report) {
   const s = diff.summary
+  const hasProfile = diff.nodes.some((n) => n.base?.profile || n.target?.profile)
   const rows = diff.nodes.map((n) => [
     esc(n.node_id),
     n.status,
@@ -49,6 +55,11 @@ export function markdown(diff: Report) {
     n.latency.delta_ms ?? '—',
     n.latency.delta_pct == null ? '—' : Number(n.latency.delta_pct.toFixed(3)) + '%',
     n.reasons.join(', '),
+    ...(hasProfile
+      ? ['calls', 'self_ms'].map((key) =>
+          [n.base, n.target].map((raw) => raw?.profile?.[key as 'calls' | 'self_ms'] ?? '—').join(' / '),
+        )
+      : []),
   ])
   return [
     '# TraceDiff · ' + esc(diff.base_run.version) + ' → ' + esc(diff.target_run.version),
@@ -65,8 +76,38 @@ export function markdown(diff: Report) {
       ' · ' +
       diff.config.ignore.length +
       ' ignore rules',
-    '| Node ID | State | Base ms | Target ms | Δ ms | Δ % | Findings |',
-    '|---|---|---:|---:|---:|---:|---|',
+    ...(diff.code_changes.length
+      ? [
+          '| Code | Location | Edit | Target |',
+          '|---|---|---|---|',
+          ...diff.code_changes.map(
+            (c) =>
+              '| ' +
+              esc(c.name) +
+              ' | ' +
+              esc(c.file) +
+              ':' +
+              (c.after_lines.length ? c.after_lines : c.before_lines).slice(0, 20).join(',') +
+              ' | ' +
+              c.kind +
+              ' | ' +
+              (c.kind === 'removed'
+                ? 'removed'
+                : !c.executed_after
+                  ? 'not called'
+                  : c.after_lines.length && c.hit_after?.length === 0
+                    ? 'no line hit'
+                    : c.hit_after?.length
+                      ? c.hit_after.length + '/' + c.after_lines.length + ' lines hit'
+                      : 'called') +
+              ' |',
+          ),
+          '',
+        ]
+      : []),
+    '| Node ID | State | Base ms | Target ms | Δ ms | Δ % | Findings |' +
+      (hasProfile ? ' Calls (B/T) | Self ms (B/T) |' : ''),
+    '|---|---|---:|---:|---:|---:|---|' + (hasProfile ? '---:|---:|' : ''),
     ...rows.map((row) => '| ' + row.join(' | ') + ' |'),
   ]
     .map((s, i) => (i < 4 ? s + '\n' : s))

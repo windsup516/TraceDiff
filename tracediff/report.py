@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from .engine import TraceError
+from .engine.source_diff import uncovered
 from .engine.validation import check_ms
 
 
@@ -16,6 +17,8 @@ def gate(result, fail_on="", max_total_ms=None):
             "error": bool(s["error"] or result["target_run"]["status"] == "error"),
             "input": s["input_drifts"],
             "output": s["output_drifts"],
+            "code": s["code_changes"],
+            "uncovered": any(uncovered(edit) for edit in result["code_changes"]),
             "latency": s["latency_regressions"],
             "total": s["regressed"],
             "removed": s["removed"],
@@ -85,6 +88,24 @@ def report(result, markdown=False):
             )
         if result["warnings"]:
             text.append("Warnings: " + ", ".join(result["warnings"]))
+        if result["code_changes"]:
+            edits = []
+            for edit in result["code_changes"]:
+                lines = edit["after_lines"] or edit["before_lines"]
+                where = edit["file"] + (":" + ",".join(map(str, lines[:20])) if lines else "")
+                observed = (
+                    "removed"
+                    if edit["kind"] == "removed"
+                    else "not called"
+                    if not edit["executed_after"]
+                    else "no line hit"
+                    if uncovered(edit) and not edit["hit_after"]
+                    else "called"
+                    if not edit["hit_after"]
+                    else f"{len(edit['hit_after'])}/{len(edit['after_lines'])} lines hit"
+                )
+                edits.append([edit["name"], where, edit["kind"], observed])
+            text.append(_table(["Code", "Location", "Edit", "Target"], edits, markdown))
         cols = ["Node ID", "Status", "Base ms", "Target ms", "Δ ms", "Δ %", "Reason"]
         rows = [
             [
@@ -98,6 +119,16 @@ def report(result, markdown=False):
             ]
             for n in result["nodes"]
         ]
+        if any((n["target"] or n["base"]).get("profile") for n in result["nodes"]):
+            cols.extend(["Calls (B/T)", "Self ms (B/T)"])
+            for row, node in zip(rows, result["nodes"], strict=True):
+                for field in ("calls", "self_ms"):
+                    row.append(
+                        " / ".join(
+                            _num((node[side] or {}).get("profile", {}).get(field))
+                            for side in ("base", "target")
+                        )
+                    )
     else:
         text.append(
             "TraceDiff · "

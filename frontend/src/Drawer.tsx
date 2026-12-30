@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { ArrowRight, ChevronRight, EyeOff, ListTree, TriangleAlert } from 'lucide-react'
 import { diffWordsWithSpace } from 'diff'
 import { Badge, CopyButton, Delta, displayName, Modal, num, reason, useT } from './core'
+import { ProfilePanel } from './Profile'
 import type { Field, Item, Json, Op, Report, Side, Tab } from './types'
 
 type Row = { left?: string; right?: string; path: string; changed?: boolean; hint?: string }
@@ -108,8 +109,10 @@ function CodeDiff({
   const t = useT()
   const [only, setOnly] = useState(false)
   const ops = item.io_diff[(field + '_ops') as 'input_ops' | 'output_ops']
-  const left = item.base?.[field],
-    right = item.target?.[field]
+  const multi = [item.base, item.target].some((n) => (n?.profile?.io_count || 0) > 1)
+  const value = (n: Item['base']) => (multi && n?.profile?.io_count === 1 ? [n[field]] : n?.[field])
+  const left = value(item.base),
+    right = value(item.target)
   const lines = useMemo(() => {
     let l = 0,
       r = 0
@@ -152,7 +155,7 @@ function CodeDiff({
           {sides.map((side) => (
             <div key={side}>
               <strong>{side === 'base' ? t('基准', 'Base') : t('目标', 'Target')}</strong>
-              {item[side] && <CopyButton value={pretty(item[side]![field])} />}
+              {item[side] && <CopyButton value={pretty(side === 'base' ? left : right)} />}
             </div>
           ))}
         </div>
@@ -239,17 +242,21 @@ export function Details({
   ignore: (p: string) => void
 }) {
   const t = useT()
+  const profiled = Boolean(item.target?.profile || item.base?.profile)
   const [tab, setTab] = useState<Tab>(
     initial ||
       (item.target?.error || item.base?.error
         ? 'error'
-        : item.io_diff.input_changed && !item.io_diff.output_changed
-          ? 'input'
-          : item.reasons.includes('parents_changed') && !item.io_diff.output_changed
-            ? 'topology'
-            : 'output'),
+        : profiled
+          ? 'profile'
+          : item.io_diff.input_changed && !item.io_diff.output_changed
+            ? 'input'
+            : item.reasons.includes('parents_changed') && !item.io_diff.output_changed
+              ? 'topology'
+              : 'output'),
   )
   const tabs: Record<Tab, string> = {
+    profile: t('代码与耗时', 'Code & timing'),
     input: t('输入', 'Input'),
     output: t('输出', 'Output'),
     topology: t('拓扑', 'Topology'),
@@ -314,12 +321,13 @@ export function Details({
           ))}
         {captured.length > 0 && (
           <div className="warning-text">
-            {t('有限采集', 'Limited capture')}: {captured.join(', ')}
+            {t('有限采集', 'Limited capture')}: {captured.map((x) => reason(x, t)).join(' · ')}
           </div>
         )}
       </div>
       <div className="detail-tabs">
         {(Object.keys(tabs) as Tab[]).map((k) => {
+          if (k === 'profile' && !profiled) return null
           const count =
             k === 'input'
               ? item.io_diff.input_ops.length
@@ -337,6 +345,9 @@ export function Details({
         })}
       </div>
       <div className="dialog-body detail-body">
+        {tab === 'profile' && profiled && (
+          <ProfilePanel key={diff.target_run.run_id} diff={diff} item={item} selectItem={select} />
+        )}
         {(tab === 'input' || tab === 'output') && (
           <CodeDiff key={tab} item={item} field={tab} toggleIgnore={ignore} />
         )}

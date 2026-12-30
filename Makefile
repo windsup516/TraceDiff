@@ -9,7 +9,7 @@ test:
 	$(PYTHON) -m pytest -q
 
 ui:
-	cd frontend && npm ci && npm run build
+	cd frontend && npm ci && npm run build && npm run standalone
 
 e2e:
 	cd frontend && npm test

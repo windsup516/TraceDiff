@@ -7,6 +7,7 @@ from collections import Counter
 from .diagnostics import diagnose
 from .io_diff import diff_io, ignore_paths
 from .latency import latency
+from .source_diff import profile_reasons, source_changes
 from .topology import merge_edges
 from .validation import check_thresholds, parents, validate_run
 
@@ -35,6 +36,7 @@ def _node(a, b, config):
             reasons.append("recovered")
         if a["name"] != b["name"]:
             reasons.append("renamed")
+        reasons.extend(profile_reasons(a, b))
         if before != after:
             reasons.append("parents_changed")
         for reason in ("input_changed", "output_changed"):
@@ -85,10 +87,12 @@ def compare(
     left, right = validate_run(base), validate_run(target)
     nodes = [_node(left.get(k), right.get(k), config) for k in sorted(left.keys() | right.keys())]
     edges = merge_edges(left, right)
+    changes = source_changes(left, right)
     a, b = base["meta"], target["meta"]
     overall = latency(a["duration_ms"], b["duration_ms"], threshold_pct, min_delta_ms)
     counts = Counter(n["status"] for n in nodes)
     summary = {
+        "code_changes": len(changes),
         "total_base_ms": a["duration_ms"],
         "total_target_ms": b["duration_ms"],
         **overall,
@@ -120,4 +124,5 @@ def compare(
         "edges": edges,
         "warnings": warnings,
         "diagnostics": diagnose(nodes),
+        "code_changes": changes,
     }

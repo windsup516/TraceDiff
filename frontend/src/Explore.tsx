@@ -22,7 +22,7 @@ import {
   statuses,
   useT,
 } from './core'
-import type { Item, Report, Trend, Metric, Tab } from './types'
+import type { Item, RawNode, Report, Trend, Metric, Tab } from './types'
 import type { Filter } from './Controls'
 import { request } from './api'
 
@@ -39,7 +39,10 @@ type Props = {
   change: (f: Filter) => void
   choose: (n: Item, tab?: Tab) => void
 }
-type Sort = 'chronological' | 'base' | 'target' | 'delta' | 'pct'
+type Sort = 'chronological' | 'base' | 'target' | 'delta' | 'pct' | 'calls' | 'self'
+function activeIntervals(r: RawNode): [number, number][] {
+  return r.profile?.intervals.length ? r.profile.intervals : [[r.start_us, r.latency_ms * 1000]]
+}
 export function Explore({ diff, filter, change, choose }: Props) {
   const t = useT()
   const [view, set] = useState<'table' | 'waterfall'>('table')
@@ -47,6 +50,7 @@ export function Explore({ diff, filter, change, choose }: Props) {
   const [sort, by] = useState<Sort>('chronological')
   const [desc, setDesc] = useState(true)
   const [count, more] = useState(100)
+  const profiled = diff.nodes.some((n) => n.base?.profile || n.target?.profile)
   const rows = orderNodes(diff.nodes).filter(
     (n) =>
       matches(n, filter) &&
@@ -55,22 +59,25 @@ export function Explore({ diff, filter, change, choose }: Props) {
         .toLowerCase()
         .includes(query.toLowerCase().trim()),
   )
-  const max = Math.max(
-    1,
-    diff.summary.total_base_ms,
-    diff.summary.total_target_ms,
-    ...diff.nodes.flatMap((n) =>
-      [n.base, n.target].map((r) => (r ? r.start_us / 1000 + r.latency_ms : 0)),
-    ),
-  )
+  let max = profiled ? 0.001 : Math.max(1, diff.summary.total_base_ms, diff.summary.total_target_ms)
+  for (const node of diff.nodes)
+    for (const r of [node.base, node.target]) {
+      if (r)
+        for (const [start, duration] of activeIntervals(r))
+          max = Math.max(max, (start + duration) / 1000)
+    }
   const value = (n: Item) =>
-    sort === 'base'
-      ? n.base?.latency_ms
-      : sort === 'target'
-        ? n.target?.latency_ms
-        : sort === 'pct'
-          ? n.latency.delta_pct
-          : n.latency.delta_ms
+    sort === 'calls'
+      ? n.target?.profile?.calls
+      : sort === 'self'
+        ? n.target?.profile?.self_ms
+        : sort === 'base'
+          ? n.base?.latency_ms
+          : sort === 'target'
+            ? n.target?.latency_ms
+            : sort === 'pct'
+              ? n.latency.delta_pct
+              : n.latency.delta_ms
   if (sort !== 'chronological')
     rows.sort((a, b) => {
       const av = value(a),
@@ -95,7 +102,7 @@ export function Explore({ diff, filter, change, choose }: Props) {
   function node(n: Item) {
     const Icon = nodeIcon(n.node_id)
     return (
-      <span className="name-cell">
+      <span className="name-cell" title={n.node_id}>
         <Icon size={16} />
         <b>{displayName(n, t)}</b>
         {n.node_id !== displayName(n, t) && <code>{n.node_id}</code>}
@@ -103,7 +110,7 @@ export function Explore({ diff, filter, change, choose }: Props) {
     )
   }
   return (
-    <section className="panel explore" id="nodes">
+    <section className={'panel explore' + (profiled ? ' profile-explore' : '')} id="nodes">
       <div className="panel-head">
         <div className="table-tabs">
           <button aria-pressed={view === 'table'} onClick={() => set('table')}>
@@ -167,6 +174,8 @@ export function Explore({ diff, filter, change, choose }: Props) {
                 {column(t('目标耗时', 'Target'), 'target')}
                 {column(t('耗时差', 'Δ time'), 'delta')}
                 {column(t('变化率', 'Δ %'), 'pct')}
+                {profiled && column(t('调用次数', 'Calls'), 'calls')}
+                {profiled && column(t('自身耗时 (ms)', 'Self (ms)'), 'self')}
                 <th>{t('变化原因', 'Findings')}</th>
                 <th />
               </tr>
@@ -195,6 +204,16 @@ export function Explore({ diff, filter, change, choose }: Props) {
                   <td>
                     <Delta time={n.latency} plain />
                   </td>
+                  {profiled && (
+                    <td>
+                      {num(n.base?.profile?.calls)} → {num(n.target?.profile?.calls)}
+                    </td>
+                  )}
+                  {profiled && (
+                    <td>
+                      {num(n.base?.profile?.self_ms)} → {num(n.target?.profile?.self_ms)}
+                    </td>
+                  )}
                   <td className="findings">
                     {n.reasons.length ? n.reasons.map((r) => reason(r, t)).join(' · ') : '—'}
                   </td>
@@ -218,10 +237,15 @@ export function Explore({ diff, filter, change, choose }: Props) {
               {t('目标', 'Target')}
             </span>
             <small>
-              {t(
-                '按运行起点对齐；嵌套与并行耗时不可相加。',
-                'Aligned at run start. Nested and parallel durations overlap.',
-              )}
+              {profiled
+                ? t(
+                    '按运行起点显示每个函数前 128 段活动区间，扣除记录器计时。',
+                    'First 128 active intervals per function; excludes measured recorder time.',
+                  )
+                : t(
+                    '按运行起点对齐；嵌套与并行耗时不可相加。',
+                    'Aligned at run start. Nested and parallel durations overlap.',
+                  )}
             </small>
           </div>
           <div className="water-row">
@@ -238,15 +262,17 @@ export function Explore({ diff, filter, change, choose }: Props) {
               <div className="tracks">
                 {[n.base, n.target].map((r, i) => (
                   <div className="track" key={i}>
-                    {r && (
-                      <i
-                        style={{
-                          left: (r.start_us / 1000 / max) * 100 + '%',
-                          width: (r.latency_ms / max) * 100 + '%',
-                        }}
-                        title={`+${num(r.start_us / 1000)} ms · ${num(r.latency_ms)} ms`}
-                      />
-                    )}
+                    {r &&
+                      activeIntervals(r).map(([start, duration], j) => (
+                        <i
+                          key={j}
+                          style={{
+                            left: (start / 1000 / max) * 100 + '%',
+                            width: (duration / 1000 / max) * 100 + '%',
+                          }}
+                          title={`#${j + 1} · +${num(start / 1000)} ms · ${num(duration / 1000)} ms`}
+                        />
+                      ))}
                   </div>
                 ))}
               </div>
@@ -333,7 +359,14 @@ export function Trends({ diff, demo }: { diff: Report; demo: boolean }) {
       ) : (
         <>
           <p className="trend-note">
-            {demo ? t('以下为内置模拟样本。', 'These are synthetic samples. ') : ''}
+            {demo
+              ? a.case_id === 'electricity'
+                ? t(
+                    '内置电费计算实测样例，每版仅运行一次。',
+                    'One example measurement per billing revision. ',
+                  )
+                : t('以下为内置模拟样本。', 'These are synthetic samples. ')
+              : ''}
             {t(
               '按版本和场景选择最近的运行，独立于具体运行 ID。节点只统计实际执行次数。',
               'Cohorts use the latest runs by version and case, independent of selected run IDs. Only executed nodes count.',

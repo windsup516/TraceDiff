@@ -1,6 +1,6 @@
 {
   "name": "tracediff-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "vite",
+    "standalone": "tsc --noEmit && vite build --mode standalone && node scripts/single-file.mjs",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "playwright test",

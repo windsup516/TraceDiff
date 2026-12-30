@@ -15,7 +15,7 @@ from .suite import DEFAULT_SUITE_GATE, format_suite, suite
 
 def parser():
     root = argparse.ArgumentParser(
-        prog="tracediff", description="Compare local agent and backend traces"
+        prog="tracediff", description="Compare code, outputs and step timings of two local runs"
     )
     root.add_argument("--version", action="version", version=__version__)
     subs = root.add_subparsers(dest="cmd", required=True)
@@ -30,6 +30,7 @@ def parser():
         p.add_argument("--no-open", action="store_true")
     for cmd, help_text in (
         ("list", "List completed runs"),
+        ("otel", "Compare two complete OTLP/JSON files from any language"),
         ("diff", "Compare run IDs or JSONL paths"),
         (
             "suite",
@@ -38,18 +39,33 @@ def parser():
         ("trends", "Compare repeated runs of two versions for one case"),
     ):
         p = subs.add_parser(cmd, help=help_text)
-        sources = p.add_mutually_exclusive_group()
-        sources.add_argument("--demo", action="store_true", help="Use synthetic runs in memory")
-        sources.add_argument("--dir", help="Directory of collected traces")
+        if cmd == "otel":
+            p.add_argument(
+                "--io",
+                action="store_true",
+                help="Read explicit tracediff.input and tracediff.output string attributes",
+            )
+            p.add_argument("--case", default="otel")
+            p.add_argument("--port", type=int, default=0)
+            p.add_argument("--no-open", action="store_true")
+        else:
+            sources = p.add_mutually_exclusive_group()
+            sources.add_argument("--demo", action="store_true", help="Use bundled runs in memory")
+            sources.add_argument("--dir", help="Directory of collected traces")
         p.add_argument(
             "--format",
-            choices=["text", "json"] + ([] if cmd == "list" else ["markdown"]),
-            default="text",
+            choices=["text", "json"]
+            + ([] if cmd == "list" else ["markdown"])
+            + (["web"] if cmd == "otel" else []),
+            default="web" if cmd == "otel" else "text",
         )
         if cmd == "list":
             continue
-        p.add_argument("base", help="Version" if cmd != "diff" else "Run ID or path")
-        p.add_argument("target", help="Version" if cmd != "diff" else "Run ID or path")
+        source = (
+            "OTLP/JSON path" if cmd == "otel" else "Version" if cmd != "diff" else "Run ID or path"
+        )
+        p.add_argument("base", help=source)
+        p.add_argument("target", help=source)
         p.add_argument(
             "--threshold",
             type=float,
@@ -70,7 +86,7 @@ def parser():
             + (
                 "regression,watch,insufficient,error"
                 if cmd == "trends"
-                else "error,latency,total,input,output,removed,topology,warning"
+                else "error,latency,total,input,output,code,uncovered,removed,topology,warning"
             ),
         )
         if cmd == "trends":
@@ -85,6 +101,36 @@ def parser():
                 default=[],
                 help="Repeatable /input/... or /output/... pointer",
             )
+    for cmd, help_text in (
+        ("run", "Run a Python calculation and compare with the previous run"),
+        ("watch", "Rerun a trusted, repeatable Python script on save and update the dashboard"),
+    ):
+        p = subs.add_parser(cmd, help=help_text)
+        p.add_argument("--dir", help="Trace directory")
+        p.add_argument(
+            "--case",
+            help="Stable scenario ID; default is relative script name and argument fingerprint",
+        )
+        p.add_argument("--label", help="Set a version label instead of the project fingerprint")
+        p.add_argument("--root", help="Local import root, defaults to the script directory")
+        p.add_argument(
+            "--io",
+            action="store_true",
+            help="Opt in to recording up to 8 input/output samples per function",
+        )
+        p.add_argument(
+            "--source",
+            action="store_true",
+            help="Store local source snippets in traces; private projects only",
+        )
+        p.add_argument(
+            "--lines", action="store_true", help="Measure per-line self time (higher overhead)"
+        )
+        if cmd == "watch":
+            p.add_argument("--port", type=int, default=0)
+            p.add_argument("--no-open", action="store_true")
+        p.add_argument("script", help="Python entry point")
+        p.add_argument("arguments", nargs=argparse.REMAINDER, help="Arguments passed to the script")
     v = subs.add_parser("validate", help="Check one or more JSONL files")
     v.add_argument("paths", nargs="+")
     return root
@@ -101,12 +147,44 @@ def _run(args):
             open_browser=not args.no_open,
         )
         return 0
+    if args.cmd == "run":
+        from .profiling.runner import execute
+
+        return execute(args)
+    if args.cmd == "watch":
+        from .profiling.watch import watch
+
+        return watch(args)
     if args.cmd == "validate":
         for path in args.paths:
             r = load_run(path)
             print(f"OK  {r['meta']['run_id']}  {len(r['nodes'])} nodes")
         return 0
-    store = Catalog.demo() if args.demo else Catalog(args.dir)
+    if args.cmd == "otel":
+        from .otel import read_otel
+
+        store = Catalog.pair(
+            read_otel(args.base, "base", args.case, with_io=args.io),
+            read_otel(args.target, "target", args.case, with_io=args.io),
+        )
+        if args.format == "web":
+            if (
+                args.fail_on
+                or args.max_total_ms is not None
+                or args.ignore
+                or args.threshold != 20
+                or args.min_delta_ms
+            ):
+                raise TraceError(
+                    "INVALID_FORMAT",
+                    "Use --format text, json or markdown for CLI rules. The dashboard has its own controls.",
+                )
+            from .server import serve
+
+            serve(catalog=store, port=args.port, open_browser=not args.no_open)
+            return 0
+    else:
+        store = Catalog.demo() if args.demo else Catalog(args.dir)
     if args.cmd == "list":
         listing = store.listing()
         if args.format == "json":
@@ -141,7 +219,11 @@ def _run(args):
             else format_suite(result, args.format == "markdown")
         )
         return int(bool(result["failed"]))
-    if args.cmd == "diff":
+    if args.cmd == "otel":
+        result = compare(
+            store.get("otel-base"), store.get("otel-target"), ignore=args.ignore, **config
+        )
+    elif args.cmd == "diff":
 
         def resolve(key):
             if key.endswith(".jsonl") and Path(key).is_file():
@@ -165,9 +247,14 @@ def _run(args):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    # A double-click or a bare command should open a useful dashboard, not a usage error.
+    if argv is None:
+        argv = sys.argv[1:]
     try:
-        return _run(args)
+        if not argv:
+            catalog = Catalog()
+            argv = ["serve" if catalog.rows or catalog.issues else "demo", "--port", "0"]
+        return _run(parser().parse_args(argv))
     except TraceError as exc:
         print(f"{exc.code}: {exc}", file=sys.stderr)
     except OSError as exc:

@@ -2,6 +2,9 @@
 
 ```mermaid
 flowchart TD
+    X["Trusted Python script"] --> Y["Fingerprint and profile"]
+    Y --> W
+    O["Two OTLP/JSON exports"] --> D
     S["SDK / optional ASGI wrapper"] --> T["Context-local run + parent"]
     T --> W["Snapshot and append to private temporary file"]
     W --> V["Validate identities, totals and DAG"]
@@ -9,7 +12,7 @@ flowchart TD
     J --> C["Catalog: bounded footer index"]
     C --> D["Selected runs: full read + validation"]
     D --> A["Align by node_id"]
-    A --> G["Direct parents + edge sets"]
+    A --> G["Direct parents + edge sets + source changes"]
     A --> I["JSON Pointer + line diff"]
     A --> L["Exact threshold checks"]
     G & I & L --> R["Status, reason list and diagnostic leads"]
@@ -19,9 +22,63 @@ flowchart TD
 
 ## Data model
 
-Each line follows [schema.json](schema.json), a JSON Schema 2020-12 definition for individual records. UTF-8, no duplicate keys, nonfinite numbers, or blank lines. Each file contains zero or more nodes in completion order, then one required `run_end`. All rows agree on schema version, run ID, version and case ID. Timestamps include a UTC offset; node timing uses a monotonic clock. The SDK stores a temporary file until final validation and atomic publication. Atomic visibility does not guarantee durability after power loss.
+Each line follows [schema.json](schema.json), a JSON Schema 2020-12 definition for individual records. UTF-8, no duplicate keys, nonfinite numbers, or blank lines. Each file contains zero or more nodes in any order, then one required `run_end`. All rows agree on schema version, run ID, version and case ID. Timestamps include a UTC offset; node timing uses a monotonic clock. The SDK stores a temporary file until final validation and atomic publication. Atomic visibility does not guarantee durability after power loss.
 
 Runtime checks also enforce graph invariants and numeric bounds. A single run may have multiple roots. Parent and additional dependencies form an unordered, unique set of direct predecessors. Node names are labels; a changed ID is not matched by name, position or value. Never assume that a skipped node was deleted from source code.
+
+## Python edit loop
+
+```mermaid
+flowchart LR
+    A["Entrypoint and local imports"] --> B["AST + line fingerprints"]
+    B --> C["Fresh child on save"]
+    C --> D["Main-thread Python events"]
+    D --> E["Profiles and source_index"]
+    E --> F["Atomic run"]
+    F --> G["Newest two records for case"]
+    G --> H["Dashboard refresh"]
+```
+
+The watcher runs from the CLI only. It polls a set of indexed source paths, debounces writes, starts one child at a time and updates a revision counter after each attempt. Following a revision is independent of executing the next one. The browser polls status; it cannot submit a command. A failed parse or a changed file during execution will not publish the attempted trace. Program failures can produce a completed trace marked `error`.
+
+A static pass resolves imports under the project root and names functions by relative path and lexical name, not absolute line number. Repeated definitions get ordinal suffixes. The index records token fingerprints (notably including indentation depth and literals) by line, and groups them by symbol. Blank lines, comments and many cosmetic edits are intentionally invisible. Moving or renaming a symbol can yield delete + add. Generated code, dynamic imports, import aliases resolved by custom loaders, changes to inputs, and changes to the interpreter or environment are not a source index. Compare the same interpreter and configuration on both sides. Removing an import can remove a file from the index without deleting it from disk.
+
+The runner aggregates active frames under one node per symbol. Re-entering a suspended coroutine is not a new invocation. Synchronous blocking counts as active time. The profiler subtracts measured callback time, but event dispatch and altered execution overhead remain. A node's billed inclusive time counts only its outermost recursion depth. Caller counts retain recursive back edges even when drawing them would violate the DAG. Ordering into a DAG is for visualization, not a full event log.
+
+| JSONL extension | Interpretation |
+|---|---|
+| `profile.file`, `line`, `end_line`, `code_hash` | Relative location and token fingerprint, independent of the stable ID |
+| `calls`, `self_ms`, `mean_ms`, `max_ms`, `max_call` | Count, exclusive time, mean active inclusive time/call, maximum and its 1-based ordinal |
+| `call_us`, `intervals` | Up to 128 active invocation durations in entry order, and independently up to 128 outer segments `[start_us, duration_us]` |
+| `line_metrics` | Tuples `[line, hits, self_us]`; absent observations are different from zero elapsed microseconds |
+| `callers`, `io_count` | Direct caller ID → count; number of argument/return pairs kept. One pair is unwrapped, multiple pairs form arrays. A comparison with multiple samples wraps a single sample on the other side. |
+| `source_index` | On the entry node: symbols, including cold functions. Each symbol has `lines` of `[number, fingerprint, optional text]`. No text unless requested. |
+
+When both indexes exist the engine diffs per-symbol line fingerprints. The `code_changes` array is separate from the executed node union, so cold edits cannot invent a duration. For changed target lines `hit_after=null` means an executed function without line measurements, `[]` means no matching event, and an array lists actual matches. The `uncovered` policy skips deletions; it flags absent target execution or missed changed lines with known line data. This is not branch coverage.
+
+## Comparison acceptance matrix
+
+One stable ID, matched case, equivalent recorded inputs and successful outputs unless noted. Threshold 20%, floor 0 ms. The API keeps **all** reasons as well as a single display state.
+
+| Base → target | Expected result |
+|---|---|
+| 100 → 100 ms, identical fields | `unchanged`, `exact_match=true`, 0 ms, 0% |
+| 100 → 120 ms | `unchanged`, `exact_match=false`; equality at the boundary does not trigger |
+| 100 → 120.001 ms | `changed`, `latency_regressed`, +20.001 ms, +20.001% |
+| 0.02 → 0.04 ms with 1 ms floor | +100% displayed, no regression |
+| 0 → 1 ms | `from_zero`, percentage null, regression under default floor |
+| Output field 1 → 2 | `changed`, `output_changed`, one replacement at that field |
+| Object key order only | no I/O edits |
+| Missing → success / success → missing | `added` / `removed`, no paired delta |
+| Missing → failed | `error`, reasons `node_added` and `execution_error` |
+| Failed → success | `changed`, `recovered`; no normal output comparison |
+| Parent A → B | `parents_changed`, remove A edge, add B edge |
+| Either side metadata only | no scored I/O, `LIMITED_CAPTURE`, no exact-match claim |
+| Edited helper never called | source edit only, no invented timing, `uncovered` fails |
+| Edited 2 lines; only 1 emits a line event | `1/2 lines hit`; `uncovered` fails |
+| Duplicate ID / unknown dependency / cycle in one run | Reject with `DUPLICATE_NODE_ID` / `MISSING_PARENT` / `CYCLE` |
+
+See [engine tests](../tests/engine/test_status.py) and [edit loop tests](../tests/integration/test_edit_loop.py) for executable criteria.
 
 ## Determinism
 
@@ -38,7 +95,7 @@ Runtime checks also enforce graph invariants and numeric bounds. A single run ma
 
 ## Runtime boundaries
 
-The engine accepts plain `{"nodes":[...],"meta":{...}}` objects. `compare` never changes them. Treat returned nested records as read-only. Human CI summaries omit payloads. The ASGI integration is optional and imports no framework. The dashboard consumes the same engine output as the CLI. File comparisons run locally; the UI uses local assets only. The demo adds deterministic synthetic historical samples in memory for its trends view.
+The engine accepts plain `{"nodes":[...],"meta":{...}}` objects. `compare` never changes them. Treat returned nested records as read-only. Human CI summaries omit payloads. The ASGI integration is optional and imports no framework. The loopback dashboard consumes the Python engine output. The downloadable HTML uses a separate browser comparator, bundled UI assets, and no API calls. Tests compare complete reports on the three public demo pairs. Text or token matching in ambiguous long repeated sequences can differ between runtimes; Python is the reference for CI. The gateway demo adds synthetic historical samples in memory; the electricity demo ships two measured executions with fixed display metadata.
 
 ## 中文要点
 

@@ -52,3 +52,28 @@ def test_command_line_outside_package_dir(tmp_path):
         timeout=15,
     )
     assert result.returncode == 0 and len(list(tmp_path.glob("*.jsonl"))) == 3
+
+
+def test_portable_computation_and_history_outside_checkout(tmp_path):
+    archive = build(tmp_path)
+    entry = tmp_path / "compute.py"
+    cmd = [sys.executable, "-I", str(archive)]
+    for k in (4, 5):
+        entry.write_text(f"def work(x):\n    return x * {k}\nprint(work(10))\n")
+        reply = subprocess.run(
+            [*cmd, "run", "--lines", "--io", str(entry)],
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        assert reply.stdout.strip() == str(k * 10)
+    assert "output changed" in reply.stderr
+    assert "compute.py:2" in reply.stderr
+    sample = subprocess.check_output(
+        [*cmd, "diff", "energy-v1", "energy-v2", "--demo", "--format", "json"],
+        cwd=tmp_path,
+        timeout=15,
+    )
+    assert json.loads(sample)["summary"]["code_changes"] == 3

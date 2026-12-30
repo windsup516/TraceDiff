@@ -36,6 +36,8 @@ def suite(
         "error",
         "input",
         "output",
+        "code",
+        "uncovered",
         "latency",
         "total",
         "topology",

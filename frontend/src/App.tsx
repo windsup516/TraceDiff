@@ -28,8 +28,9 @@ import {
 } from './Controls'
 import { IconButton, Locale, reason, translate } from './core'
 import { Explore, matches, Trends } from './Explore'
+import { SourcePanel } from './Profile'
 import Topology from './Topology'
-import type { Config, Item, Lang, Listing, Preview, Report, Tab } from './types'
+import type { Config, Item, Lang, Listing, Preview, Report, Tab, WatchState } from './types'
 
 const Details = lazy(() => import('./Drawer').then((module) => ({ default: module.Details })))
 
@@ -47,11 +48,26 @@ function save(key: string, val: string) {
     /* Storage is optional in private windows. */
   }
 }
+const standalone = import.meta.env.MODE === 'standalone'
+const params = new URLSearchParams(location.search)
+const localeFromURL = params.get('lang')
+const example = params.get('demo')
+function updateUrl(key: string, value: string) {
+  if (location.protocol === 'file:') return
+  const url = new URL(location.href)
+  url.searchParams.set(key, value)
+  history.replaceState(null, '', url)
+}
+const initialLang =
+  localeFromURL === 'en' || localeFromURL === 'zh'
+    ? localeFromURL
+    : pref('lang', standalone && !navigator.language.toLowerCase().startsWith('zh') ? 'en' : 'zh')
+
 const defaults: Config = { threshold_pct: 20, min_delta_ms: 0, ignore: [] }
 const blank: Listing = { base: null, target: null, demo: false, runs: [], issues: [] }
 
 export default function App() {
-  const [lang, setLang] = useState<Lang>(() => (pref('lang', 'zh') === 'en' ? 'en' : 'zh'))
+  const [lang, setLang] = useState<Lang>(initialLang === 'en' ? 'en' : 'zh')
   const [light, setLight] = useState(() => pref('theme', 'dark') === 'light')
   const t = translate(lang)
   const [page, navigate] = useState<'diff' | 'trends'>('diff')
@@ -67,9 +83,16 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [revision, reload] = useState(0)
+  const [following, follow] = useState(true)
+  const [disconnected, offline] = useState(false)
   const previous = useRef<string[]>([])
   const close = () => show(null)
   const refresh = () => reload((n) => n + 1)
+  const resume = () => {
+    previous.current = []
+    follow(true)
+    refresh()
+  }
   const select = (ids: string[]) => {
     setPair(ids)
     previous.current = ids
@@ -95,8 +118,23 @@ export default function App() {
         setListing(data)
         const existing = previous.current
         const valid =
-          existing.length === 2 && existing.every((id) => data.runs.some((m) => m.run_id === id))
-        select(valid ? [...existing] : data.target ? [data.base || data.target, data.target] : [])
+          !data.watch &&
+          existing.length === 2 &&
+          existing.every((id) => data.runs.some((m) => m.run_id === id))
+        const first =
+          data.demo && (example === 'compute' || (standalone && !example))
+            ? ['energy-v1', 'energy-v2']
+            : data.demo && example === '429'
+              ? ['demo-v1', 'demo-429']
+              : data.target
+                ? [data.base || data.target, data.target]
+                : []
+        const ids = valid ? [...existing] : first
+        if (data.watch && existing.length && data.target) {
+          // Preserve the selected function and filter while stepping through saves.
+          setPair(ids)
+          previous.current = ids
+        } else select(ids)
         if (!data.target) setReport(null)
       })
       .catch((e) => {
@@ -107,6 +145,37 @@ export default function App() {
       })
     return () => controller.abort()
   }, [revision])
+
+  const watch = listing.watch
+  useEffect(() => {
+    if (!watch || preview || !following) return
+    const controller = new AbortController()
+    let timer: number
+    async function poll() {
+      try {
+        const { watch: next } = await request<{ watch: WatchState | null }>(
+          '/api/health',
+          controller.signal,
+        )
+        if (controller.signal.aborted) return
+        if (!next) throw Error()
+        offline(false)
+        if (next.revision !== watch?.revision || next.case_id !== watch.case_id) {
+          refresh()
+          return
+        }
+        if (next.busy !== watch.busy) setListing((list) => ({ ...list, watch: next }))
+      } catch {
+        if (!controller.signal.aborted) offline(true)
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 900)
+    }
+    timer = window.setTimeout(poll, 700)
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [watch, preview, following])
 
   useEffect(() => {
     if (!preview && pair.length !== 2) return
@@ -142,13 +211,41 @@ export default function App() {
   const demo = listing.demo && !preview
   const swap = () => {
     if (preview) setPreview({ base: preview.target, target: preview.base })
-    else select([pair[1], pair[0]])
+    else {
+      if (watch) follow(false)
+      select([pair[1], pair[0]])
+    }
   }
+  const scenarios = [
+    {
+      key: 'gateway',
+      pair: ['demo-v1', 'demo-v2'],
+      label: t('网关升级', 'Gateway upgrade'),
+      note: t('新增网关、路由变慢与输出漂移', 'New gateway, slower routing and output drift'),
+    },
+    {
+      key: 'compute',
+      pair: ['energy-v1', 'energy-v2'],
+      label: t('电费计算', 'Electricity bill'),
+      note: t(
+        '改计费公式，查看代码行、耗时和账单差额',
+        'Source edits, line timings and billing changes',
+      ),
+    },
+    {
+      key: '429',
+      pair: ['demo-v1', 'demo-429'],
+      label: t('429 降级', '429 fallback'),
+      note: t('异常栈、跳过节点及降级路径', 'Exception, skipped steps and fallback'),
+    },
+  ]
+  const scenario = scenarios.find((o) => o.pair[0] === pair[0] && o.pair[1] === pair[1])
   const title = demo
-    ? t('多模型 API 网关', 'Multi-model API gateway')
+    ? pair[1]?.startsWith('energy-')
+      ? t('电费计算系统', 'Electricity billing')
+      : t('多模型 API 网关', 'Multi-model API gateway')
     : report?.target_run.case_id || t('本地运行对比', 'Local traces')
-  const normal = pair[0] === 'demo-v1' && pair[1] === 'demo-v2'
-  const fallback = pair[0] === 'demo-v1' && pair[1] === 'demo-429'
+  const firstRun = !demo && !imported && pair.length === 2 && pair[0] === pair[1]
 
   return (
     <Locale.Provider value={lang}>
@@ -175,7 +272,7 @@ export default function App() {
           <div className="header-right">
             <span className="local">
               <i />
-              {t('本地运行', 'Local only')}
+              {standalone ? t('浏览器本地计算', 'In-browser only') : t('本地运行', 'Local only')}
             </span>
             <button
               className="help"
@@ -187,7 +284,11 @@ export default function App() {
             </button>
             <IconButton
               label={t('English', '简体中文')}
-              onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
+              onClick={() => {
+                const next = lang === 'zh' ? 'en' : 'zh'
+                setLang(next)
+                if (localeFromURL) updateUrl('lang', next)
+              }}
             >
               <Languages size={17} />
             </IconButton>
@@ -209,39 +310,29 @@ export default function App() {
                 className="demo-menu"
                 render={(toggle, open) => (
                   <button onClick={toggle} className="scenario" aria-expanded={open}>
-                    <span>DEMO</span>{' '}
-                    {normal
-                      ? t('网关升级', 'Gateway upgrade')
-                      : fallback
-                        ? t('429 降级', '429 fallback')
-                        : t('自由对比', 'Custom pair')}
+                    <span>DEMO</span> {scenario?.label || t('自由对比', 'Custom pair')}
                     <ChevronDown size={13} />
                   </button>
                 )}
               >
                 {(closeMenu) => (
                   <>
-                    {['demo-v2', 'demo-429'].map((id, i) => (
+                    {scenarios.map((option) => (
                       <button
-                        key={id}
+                        key={option.key}
+                        data-demo={option.key}
                         onClick={() => {
-                          select(['demo-v1', id])
+                          select(option.pair)
+                          updateUrl('demo', option.key)
                           navigate('diff')
                           closeMenu()
                         }}
                       >
                         <span>
-                          {i ? t('429 降级', '429 fallback') : t('网关升级', 'Gateway upgrade')}
-                          <small>
-                            {i
-                              ? t('异常栈、跳过节点及降级路径', 'Exception, skipped steps and fallback')
-                              : t(
-                                  '新增网关、路由回退与输出漂移',
-                                  'New gateway, slower routing and output drift',
-                                )}
-                          </small>
+                          {option.label}
+                          <small>{option.note}</small>
                         </span>
-                        {(i ? fallback : normal) && <CircleCheck size={16} />}
+                        {scenario === option && <CircleCheck size={16} />}
                       </button>
                     ))}
                   </>
@@ -258,6 +349,55 @@ export default function App() {
             {report && page === 'diff' && <ExportMenu report={report} />}
           </div>
         </div>
+        {!!watch && !imported && (
+          <div
+            className={'notice run-status ' + (disconnected || watch.exit_code ? 'warning' : '')}
+            role="status"
+          >
+            <span className="live-dot">
+              {!following
+                ? t('浏览历史', 'Browsing history')
+                : disconnected
+                  ? t('连接已断开', 'Disconnected')
+                  : watch.busy
+                    ? t('正在运行…', 'Running…')
+                    : t('保存后自动重跑', 'Rerun on save')}{' '}
+              · #{watch.revision}
+            </span>
+            {following && !disconnected && !watch.busy && !!watch.exit_code && (
+              <span>
+                {t(
+                  '运行异常，请查看终端。下方仅显示已生成的记录。',
+                  'Run failed. See the terminal. Only completed traces are shown.',
+                )}
+              </span>
+            )}
+            {following && firstRun && !watch.exit_code && !watch.busy && (
+              <span>
+                {t(
+                  '已记录基准。修改并保存项目代码后，将自动与本次对比。',
+                  'Baseline recorded. Save a code change to compare against this run.',
+                )}
+              </span>
+            )}
+            <button
+              className="btn small-btn ml-auto"
+              onClick={() => (following && !disconnected ? follow(false) : resume())}
+            >
+              {following && !disconnected
+                ? t('暂停跟随', 'Pause updates')
+                : t('跟随最新', 'Follow latest')}
+            </button>
+          </div>
+        )}
+        {firstRun && !watch && (
+          <p className="notice">
+            {t(
+              '两侧是同一次运行。选择不同版本或再次运行脚本，再刷新。',
+              'Both sides show one run. Choose a different run, or run the script again and refresh.',
+            )}
+          </p>
+        )}
         {imported && (
           <PreviewBanner
             close={() => {
@@ -276,11 +416,14 @@ export default function App() {
             report={report}
             config={config}
             preview={imported}
-            select={(i, id) => select(pair.map((p, j) => (i === j ? id : p)))}
+            select={(i, id) => {
+              if (watch) follow(false)
+              select(pair.map((p, j) => (i === j ? id : p)))
+            }}
             swap={swap}
             busy={loading || busy}
             settings={() => show('rules')}
-            refresh={refresh}
+            refresh={demo ? refresh : resume}
           />
         )}
         {listing.issues.length > 0 && !preview && (
@@ -315,6 +458,7 @@ export default function App() {
             {page === 'diff' ? (
               <>
                 <SummaryBar diff={report} filter={filter} setFilter={refine} />
+                <SourcePanel diff={report} choose={choose} key={report.target_run.run_id} />
                 <Topology diff={report} choose={choose} focus={focus} light={light} />
                 <Explore diff={report} filter={filter} change={refine} choose={choose} />
               </>
@@ -335,11 +479,11 @@ export default function App() {
               <h2>{t('还没有可用的运行记录', 'No completed runs yet')}</h2>
               <p>
                 {t(
-                  '使用 Python SDK 采集一次请求，或导入两份 JSONL 即可开始对比。',
-                  'Trace a Python request or open two JSONL files to get started.',
+                  '用 watch 运行自己的 Python 脚本，或导入两份 JSONL。',
+                  'Run your own Python script with watch or open two JSONL files.',
                 )}
               </p>
-              <code>python3 -m tracediff demo</code>
+              <code>python3 -m tracediff watch --lines main.py</code>
               <div className="flex items-center gap-3">
                 <button className="btn" onClick={refresh}>
                   <RefreshCw size={15} />
@@ -355,7 +499,14 @@ export default function App() {
         <footer>
           TraceDiff <span>·</span>{' '}
           {t('仅在本机处理 · 不上传运行数据', 'Local processing · no telemetry')}
-          <span className="ml-auto">v0.1.0</span>
+          <a
+            className="ml-auto"
+            href="https://github.com/windsup516/TraceDiff"
+            target="_blank"
+            rel="noreferrer"
+          >
+            GitHub · v0.2.0
+          </a>
         </footer>
       </main>
 

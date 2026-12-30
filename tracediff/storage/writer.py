@@ -73,11 +73,22 @@ class RunWriter:
             self._write(record)
             # Topology validation at commit needs identities and edges, not retained I/O.
             self.skeleton.append(
-                {**record, "tags": {}, "input": None, "output": None, "status": "ok", "error": None}
+                {
+                    **{k: v for k, v in record.items() if k not in ("source_index", "profile")},
+                    "tags": {},
+                    "input": None,
+                    "output": None,
+                    "status": "ok",
+                    "error": None,
+                }
             )
 
-    def finish(self, status):
-        duration = (perf_counter_ns() - self.start_ns) // 1000 / 1000
+    def finish(self, status, *, duration_ms=None):
+        duration = (
+            duration_ms
+            if duration_ms is not None
+            else (perf_counter_ns() - self.start_ns) // 1000 / 1000
+        )
         with self.lock:
             meta = {
                 **self.identity,

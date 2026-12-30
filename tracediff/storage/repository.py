@@ -70,6 +70,14 @@ class Catalog:
 
         return cls(synthetic=samples())
 
+    @classmethod
+    def pair(cls, base, target):
+        """Two explicit runs; caller order wins even when clocks disagree."""
+        store = cls(synthetic=[base, target])
+        store.synthetic = False
+        store.rows = [target["meta"], base["meta"]]
+        return store
+
     def _add(self, meta, value):
         key = meta["run_id"]
         if key in self.entries or key in self.duplicates:
@@ -119,7 +127,7 @@ class Catalog:
             run = self.get(rid)
             compact = [
                 {
-                    **n,
+                    **{k: v for k, v in n.items() if k not in ("source_index", "profile")},
                     "input": None,
                     "output": None,
                     "tags": {},

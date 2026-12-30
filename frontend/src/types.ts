@@ -4,7 +4,52 @@ export type Status = 'unchanged' | 'changed' | 'added' | 'removed' | 'error'
 export type Side = 'base' | 'target'
 export type Field = 'input' | 'output'
 export type View = 'merged' | Side
-export type Tab = Field | 'topology' | 'error'
+export type Tab = Field | 'topology' | 'error' | 'profile'
+export interface WatchState {
+  case_id: string
+  revision: number
+  busy: boolean
+  exit_code: number | null
+}
+export interface Profile {
+  file: string
+  line: number
+  end_line: number
+  code_hash: string
+  calls: number
+  self_ms: number
+  mean_ms: number
+  max_ms: number
+  max_call?: number
+  call_us?: number[]
+  io_count: number
+  intervals: [number, number][]
+  line_metrics: [number, number, number][]
+  callers: Record<string, number>
+}
+export interface SourceSymbol {
+  id: string
+  file: string
+  name: string
+  line: number
+  end_line: number
+  hash: string
+  lines: [number, string, string?][]
+}
+export interface CodeEdit {
+  node_id: string
+  name: string
+  file: string
+  kind: 'added' | 'removed' | 'edited'
+  executed_before: boolean
+  executed_after: boolean
+  hit_before: number[] | null
+  hit_after: number[] | null
+  before_lines: number[]
+  after_lines: number[]
+  before_text: string[]
+  after_text: string[]
+}
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
 export interface Meta {
   version: string
@@ -17,6 +62,7 @@ export interface Meta {
   label?: string
 }
 export interface Listing {
+  watch?: WatchState | null
   demo: boolean
   runs: Meta[]
   base: string | null
@@ -24,6 +70,8 @@ export interface Listing {
   issues: { code: string; file?: string; id?: string }[]
 }
 export interface RawNode {
+  profile?: Profile
+  source_index?: SourceSymbol[]
   node_id: string
   name: string
   parent_id: string | null
@@ -87,6 +135,7 @@ export interface Config {
   ignore: string[]
 }
 export interface Summary extends Timing, Record<Status, number> {
+  code_changes: number
   total_base_ms: number
   total_target_ms: number
   output_drifts: number
@@ -96,6 +145,7 @@ export interface Summary extends Timing, Record<Status, number> {
   edges_removed: number
 }
 export interface Report {
+  code_changes: CodeEdit[]
   diagnostics: {
     errors: string[]
     same_input_drift: string[]

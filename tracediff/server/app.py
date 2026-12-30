@@ -134,10 +134,20 @@ class Handler(BaseHTTPRequestHandler):
         if not path.startswith("/api/"):
             return self._static(path)
         if path == "/api/health":
-            return self._json(200, {"status": "ok", "version": __version__})
-        store = self.server.demo_store or Catalog(self.server.directory)
+            return self._json(
+                200, {"status": "ok", "version": __version__, "watch": self.server.watch_state}
+            )
+        store = self.server.catalog or Catalog(self.server.directory)
         if path == "/api/runs":
-            return self._json(200, store.listing())
+            state = self.server.watch_state
+            if state:
+                store.rows = [m for m in store.rows if m["case_id"] == state["case_id"]]
+            listing = store.listing()
+            if state and len(store.rows) > 1:
+                # On save, the immediately preceding run is the baseline, even
+                # if the user retained a fixed label or edited comments only.
+                listing["base"] = store.rows[1]["run_id"]
+            return self._json(200, {**listing, "watch": state})
         if path.startswith("/api/runs/"):
             return self._json(200, store.get(path[len("/api/runs/") :]))
         if path in {"/api/diff", "/api/trends"}:
@@ -181,10 +191,10 @@ class LocalServer(ThreadingHTTPServer):
         return conn, addr
 
 
-def build_server(*, port=8765, directory=None, demo=False):
+def build_server(*, port=8765, directory=None, demo=False, catalog=None):
     if not 0 <= port <= 65535:
         raise TraceError("INVALID_PORT")
-    store = Catalog.demo() if demo else None
+    store = Catalog.demo() if demo else catalog
     assets = {}
     # A fixed allow-list works for both unpacked installs and portable zipapps.
     for prefix, root in (("", STATIC), ("assets/", STATIC.joinpath("assets"))):
@@ -194,17 +204,24 @@ def build_server(*, port=8765, directory=None, demo=False):
                     assets[prefix + resource.name] = resource
     srv = LocalServer(("127.0.0.1", port), Handler)
     srv.assets = assets
-    srv.demo_store = store
+    srv.watch_state = None
+    srv.catalog = store
     srv.directory = trace_dir(directory)
     return srv
 
 
-def serve(*, port=8765, directory=None, demo=False, open_browser=True):
+def serve(*, port=8765, directory=None, demo=False, open_browser=True, catalog=None):
     if not (STATIC / "index.html").is_file():
         raise TraceError("MISSING_STATIC", "Build the dashboard with npm run build in frontend/")
-    with build_server(port=port, directory=directory, demo=demo) as server:
+    with build_server(port=port, directory=directory, demo=demo, catalog=catalog) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
-        label = "Offline demo · synthetic data" if demo else f"Directory: {server.directory}"
+        label = (
+            "Offline examples"
+            if demo
+            else "Local OTLP pair"
+            if catalog
+            else f"Directory: {server.directory}"
+        )
         print(f"TraceDiff {__version__} · {label}\n{url}\nPress Ctrl+C to stop.", flush=True)
         if open_browser:
             threading.Timer(0.2, webbrowser.open, (url,)).start()

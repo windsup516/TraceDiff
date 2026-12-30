@@ -42,8 +42,18 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npm run standalone
       - run: npx playwright install --with-deps chromium
       - run: npm test
+      - name: Prepare the standalone viewer only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
+        run: |
+          mkdir -p ../dist/pages
+          cp ../dist/TraceDiff.html ../dist/pages/index.html
+      - uses: actions/upload-pages-artifact@v5.0.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
+        with:
+          path: dist/pages
   distribution:
     runs-on: ubuntu-latest
     steps:
@@ -61,3 +71,22 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
           tracediff diff demo-v1 demo-v2 --demo
+          tracediff diff energy-v1 energy-v2 --demo
+          python "$GITHUB_WORKSPACE"/dist/TraceDiff-*.pyz diff energy-v1 energy-v2 --demo
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
+    needs: [python, dashboard, distribution]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v5.0.1
+        id: deploy

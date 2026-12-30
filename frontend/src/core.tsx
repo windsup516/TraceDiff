@@ -58,6 +58,8 @@ export const displayName = (n: Item, t: T) => {
 }
 export function reason(s: string, t: T) {
   const labels: Record<string, string> = {
+    code_changed: t('代码改动', 'Code edited'),
+    calls_changed: t('调用次数变化', 'Call count changed'),
     parents_changed: t('上游变更', 'Parent changed'),
     node_added: t('新增节点', 'New node'),
     node_removed: t('未执行', 'Not observed'),
@@ -79,6 +81,16 @@ export function reason(s: string, t: T) {
       'Capture was limited. Inspect node details.',
     ),
     TARGET_RUN_FAILED: t('目标运行失败。', 'Target run failed.'),
+    METADATA_ONLY: t('未采集输入输出', 'I/O not captured'),
+    SAMPLED_IO: t('只记录前 8 次输入输出', 'First 8 I/O samples only'),
+    POSITIONAL_ID: t(
+      '同名步骤按开始顺序对齐，请核对顺序',
+      'Repeated name; verify chronological alignment',
+    ),
+    SUSPENDED: t('部分调用未结束', 'Some calls did not finish'),
+    GENERATOR_OUTPUT_OMITTED: t('未记录生成器的产出值', 'Yielded values omitted'),
+    TRUNCATED: t('部分内容超长已截断', 'Payload truncated'),
+    UNSUPPORTED_TYPE: t('有对象未能转为 JSON', 'Some values not representable in JSON'),
   }
   return Object.hasOwn(labels, s) ? labels[s] : s
 }

@@ -41,7 +41,7 @@ def build(directory):
             if (
                 file.suffix == ".py"
                 or file.is_relative_to(PKG / "static")
-                or (file.is_relative_to(PKG / "demo" / "fixtures") and file.suffix == ".jsonl")
+                or (file.is_relative_to(PKG / "demo") and file.suffix == ".jsonl")
             ):
                 put(file.relative_to(ROOT).as_posix(), file.read_bytes())
     return path

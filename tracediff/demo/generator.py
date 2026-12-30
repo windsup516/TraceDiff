@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib.resources import files
 from pathlib import Path
 
 from ..engine import validate_run
@@ -101,7 +102,14 @@ def scenarios():
 
 def samples():
     """A short reproducible history for the Trends view. These are explicitly synthetic."""
+    from ..storage.reader import loads_run
+
     runs = scenarios()
+    folder = files("tracediff.demo").joinpath("compute")
+    for version in ("v1", "v2"):
+        runs.append(
+            loads_run(folder.joinpath(f"energy-{version}.jsonl").read_text(encoding="utf8"))
+        )
     for version in ("v1", "v2"):
         for i, jitter in enumerate(
             (1, -1, 2, 0, -2, 1, 1, -1, 0, -2, 2, 1, -1, 0, -2, 0, 1, -1, 0)

@@ -1,8 +1,68 @@
 # TraceDiff reference / 使用手册
 
-Python 3.10+ · No mandatory dependencies · v1 file format
+Python 3.10+ · No mandatory runtime dependencies · JSONL schema v1
 
-## 1. Capture / 采集
+[自动分析](#profile) · [跨语言](#otel) · [SDK](#sdk) · [ASGI](#asgi) · [命令与 CI](#cli) · [数据格式](schema.json)
+
+<a id="profile"></a>
+## From an edit to a measurement / 自动分析
+
+Use the same Python environment, input data, working directory and flags before and after a change. The Python process must already be able to run your project. TraceDiff does not install that project's dependencies. A bare `python3 -m tracediff` opens existing records, or the bundled demo if none are present. The HTML viewer shows traces; it does **not** run code.
+
+```bash
+# From this repository. With the portable build replace "-m tracediff" with "TraceDiff-0.2.0.pyz".
+python3 -m tracediff run --lines examples/energy.py
+python3 -m tracediff watch --lines --source --io examples/energy.py
+```
+
+Use one of these commands in a clean directory or set a separate `--dir` for each project. The flags belong **before** the script. Everything after it is passed to the program unchanged. For example, `python3 -m tracediff run --root . --case morning jobs/load.py --date 2026-01-01` passes `--date 2026-01-01` to `jobs/load.py`.
+
+| Option | Effect |
+|---|---|
+| `run` | Execute once. The script keeps its stdout; the timing table and differences from the previous case go to stderr. A script's nonzero exit status is not a failed comparison policy. |
+| `watch` | Execute immediately, then repeat in a new process on a settled save. The loopback dashboard follows the last two records of this case, even if their labels match. Click **Pause updates** to inspect history. Ctrl+C stops the watcher. |
+| `--lines` | Enable Python line events, hit counts and accumulated self time. Function profiles work without it. |
+| `--source` | Include project source snippets (up to 500 characters per indexed line), including uncalled functions. Otherwise store relative paths, names, line numbers and fingerprints only. |
+| `--io` | Record up to 8 argument/return pairs per function, in entry order. Omits `self` and `cls`; bounded JSON snapshots, not process stdout or generator yields. Enables exception details in the trace. |
+| `--root` | Project root for discovering local imports. Defaults to script directory; must contain the script. Static scan: at most 512 local files and 8 MiB of source. |
+| `--label`, `--case` | Version defaults to a code fingerprint. Case defaults to relative entry path plus argument fingerprint, if any. Set explicit labels for matching releases or cases. Never put private data into labels. |
+| `--dir` | Record directory, then `TRACEDIFF_DIR`, then `.tracediff/traces` under the starting working directory. This is where `serve`, `list`, `suite` and `trends` look. |
+| `--port 0`, `--no-open` | For `watch`, `serve`, `demo` and `otel` web mode: choose a free port and/or skip browser launch. The terminal prints the URL. |
+
+**Only watch repeatable entry points.** The program runs with your normal permissions, including network calls and writes. Review its side effects first. Pausing the view does not stop reruns. The watcher polls file metadata and debounces saves. It does not watch arbitrary data files, environment changes, dynamically loaded modules or new, undiscovered files. A syntactically invalid entry is rejected; a bad save during an active session keeps the last valid records until you fix it.
+
+**How to read the results:**
+
+- Start with the edited functions. Red and green source lines show the old and new line numbers, hit counts, and measured line self time. The function row shows the whole function's latency difference, not the isolated effect of that line. Multiple simultaneous edits, inputs, hardware, randomness and scheduling can confound a comparison.
+- **Self** excludes tracked nested functions. **Inclusive** counts the function's active time including children, without repeated nesting of the same recursive function. **Mean** and **slowest** include nested calls per invocation; recursive calls overlap. **Wall** is a separate elapsed measurement around script execution including the effects of tracing. Time in uninstrumented libraries, native code and waits can appear in the calling line's self time. This is not CPU time.
+- TraceDiff observes the main thread, local modules and named Python functions in the static import closure. Other processes/threads, native kernels, lambdas, dynamically generated code and nested library internals do not receive separate nodes. Async and generator resumptions are not new calls; suspended intervals are excluded from the function's active time. An async runtime's logical task relationships need not match the observed stack. Use explicit SDK spans for request wall time.
+- **Not run** means no observed execution for that function. **Not hit** means no Python line event on that line. Decorators, definitions, continuations and multiline expressions may generate events elsewhere. This is an investigation aid, not proof of branch coverage. **No measurement** is not a zero. Sub-microsecond observations may round to zero.
+- Drill down from an altered return value to **Direct callers**. Consecutive calls are compared by ordinal, not by business key. The first 128 per-call durations and first 128 outer active intervals are retained independently. If the order changes, compare inputs or use explicit IDs. Use the same capture flags in both versions.
+- For stable measurements, repeat representative cases on comparable hosts, compare P50 and P95, then confirm optimizations outside the profiler. Do not run another debugger, coverage tool or profiler that replaces the same Python trace hook.
+
+中文速查：先固定输入和环境，选择一个能反复执行的测试入口。默认只有计时和指纹；要确认实际返回值，加 `--io`，要看源码，加 `--source`。代码行的数字是本行累计自身耗时，不是改动对全系统的因果贡献。「未执行」可能是测试没覆盖；「无行事件」也可能来自多行表达式，需查看上下文。第三方库、其他线程和 GPU 内部不会自动展开。
+
+<a id="otel"></a>
+## Language-neutral trace pairs / 跨语言接入
+
+```bash
+python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --io
+# Non-interactive comparison. Expected status 1 because the route regressed by 60%.
+python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --format text --fail-on latency
+```
+
+[Before](../examples/otel/before.json) and [after](../examples/otel/after.json) simulate a delivery route. These are OTLP/JSON request objects, not TraceDiff JSONL. Any exporter language can be used if the following contract holds:
+
+- One JSON document per side, with `resourceSpans[].scopeSpans[].spans[]` for a single trace. Include every referenced parent. A stream of batches, a vendor-specific format and binary protobuf are not accepted. No collector runs inside TraceDiff.
+- Use nonzero hexadecimal 32-digit trace IDs and 16-digit span IDs, nanosecond Unix timestamps as decimal strings or integers, numeric status codes (0/1/2). Status 2 marks an error. Time is rounded to the nearest microsecond. Total time spans earliest start to latest end. Verify clocks across machines.
+- Prefer a unique, stable `tracediff.node_id` span attribute with `stringValue`. Otherwise the key is `service.name::span name`; repeated names use start order and receive a warning. Reordering, retries and concurrency can misalign these ordinal keys.
+- By default, compare identity, status, edges and latency. `--io` only reads the explicit `tracediff.input` and `tracediff.output` span attributes as strings (JSON when parseable). Successful spans need both to score I/O. Other attributes, original IDs and error details are not copied into the comparison. The mapping happens in memory; no TraceDiff files are written.
+- For policy checks use `--format text|markdown|json`. In default web mode set thresholds and ignores in the dashboard. For source or per-line metrics use Python profiling, not OTLP imports.
+
+每侧需要一份包含完整调用链的 OTLP/JSON 文件，不是任意日志。示例的路线计算从 20 增至 32 ms；启用 `--io` 可看到 3400 → 3620 米。重复名称建议在应用内提供稳定的业务 ID。
+
+<a id="sdk"></a>
+## 1. SDK capture / 采集
 
 ```python
 from tracediff import trace_node, trace_run, load_run, compare
@@ -31,7 +91,7 @@ if run.published:
 | `capture` | `full` (regular SDK) or `metadata`. Explicit option takes precedence over `TRACEDIFF_CAPTURE`. |
 | `max_chars` | Per-snapshot budget, default 65,536. Supported range 64–1,000,000. Very large values may be replaced by a marker. |
 | `strict` | False: capture/storage failures normally discard the run and issue a RuntimeWarning. True: surface instrumentation failures during tests. Business exceptions always take priority. |
-| `enabled` | False suppresses this run and its nested scopes. `TRACEDIFF_DISABLED=1` is a global off switch. |
+| `enabled` | False suppresses this run and its nested scopes. `TRACEDIFF_DISABLED=1` is a global SDK off switch, not a profiler switch. |
 | `span.mark_error(exc)` | Mark a returned failure without raising. The outer run remains successful unless an exception escapes or `run.failed=True` is set. |
 
 Decorators bind arguments, including defaults, and omit `self` and `cls`. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. Generators need `with trace_node(...)` around consumption.
@@ -61,6 +121,7 @@ Wrap a single ASGI application, or use `app.add_middleware(TraceMiddleware, vers
 
 不要用完整 URL、用户 ID 或客户姓名当作场景名。采样率 `0.01` 代表约 1% 的请求，不保证恰好每 100 次一次。应先在本地或预发环境检查开销。
 
+<a id="cli"></a>
 ## 3. CLI / 命令行
 
 ```bash
@@ -70,6 +131,7 @@ python3 -m tracediff serve --dir .tracediff/traces --port 0
 python3 -m tracediff list --dir .tracediff/traces --format json
 python3 -m tracediff validate tracediff/demo/fixtures/demo-v1.jsonl
 python3 -m tracediff diff demo-v1 demo-v2 --demo --format markdown
+python3 -m tracediff diff energy-v1 energy-v2 --demo --format markdown
 python3 -m tracediff trends v1 v2 --demo --case chat-normal --limit 20
 python3 -m tracediff suite v1 v2 --demo --fail-on error
 ```
@@ -86,11 +148,11 @@ Server commands run until stopped; use separate terminals. With an SDK install u
 
 | Command | `--fail-on` list, comma separated |
 |---|---|
-| diff | `error` (any target error, even handled), `latency` (node regression), `total` (wall-time regression), `input`, `output`, `removed`, `topology` (any node/edge insertion or deletion), `warning` |
+| diff, otel | `code` (indexed symbol changed), `uncovered` (non-deleted edit not called or any edited target line with no observed line event when line data exists), `error` (any target error, even handled), `latency` (node regression), `total` (wall-time regression), `input`, `output`, `removed`, `topology` (any node/edge insertion or deletion), `warning` |
 | suite | All diff rules plus `new` and `missing` at case level |
 | trends | `regression` (both P50 and P95), `watch` (one), `insufficient`, `error` |
 
-`diff` and `trends` report only unless configured. Exit `0` means success under the active policy; `1` means policy failure; `2` means usage, validation or data errors. Redirect Markdown to CI job summaries only after reviewing identifiers.
+`diff` and `trends` report only unless configured. Exit `0` means success under the active policy; `1` means policy failure; `2` means usage, validation or data errors. Redirect Markdown to CI job summaries only after reviewing identifiers and relative file names. `code` and `uncovered` require source manifests on both sides. With no line data, an executed function has unknown line coverage, not a proven miss. Metadata-only capture deliberately raises a warning and disables I/O scoring: use explicit gates such as `--fail-on missing,error,latency,uncovered` for metadata-only suites. Avoid assuming a green `output` check proves data was recorded.
 
 ```bash
 python3 -m tracediff suite baseline candidate --dir .tracediff/checkout \
@@ -107,17 +169,28 @@ Use **Compare** to choose the base and target runs independently. The catalog de
 
 | Route | Response |
 |---|---|
-| `GET /api/health` | status, version |
+| `GET /api/health` | status, version, watch state if active |
 | `GET /api/runs` | metadata list, default pair, indexing issues |
 | `GET /api/runs/{id}` | selected full run, not a filesystem path |
 | `GET /api/diff?base=demo-v1&target=demo-v2&threshold_pct=20&min_delta_ms=0` | complete report; repeat `ignore` for each path |
 | `GET /api/trends?base=v1&target=v2&case=chat-normal&limit=20` | version cohorts and per-node signals |
 | `POST /api/preview` | JSON object `{"base": "...JSONL...", "target": "...JSONL..."}`; evaluated in memory; same diff options in query |
 
-Local-only HTTP, no cross-site access, no mutation endpoint. Errors use `{"error":{"code":"...","message":"..."}}`. Metadata indexing reads the last line only; selection validates the entire file. When in doubt use `validate` on individual files.
+Local-only HTTP, no cross-site access, no mutation or script-execution endpoint. The standalone HTML viewer does not run or require these endpoints. Errors use `{"error":{"code":"...","message":"..."}}`. Metadata indexing reads the last line only; selection validates the entire file. When in doubt use `validate` on individual files.
 
 ## 6. Practical limits / 边界
 
-- TraceDiff v1 JSONL only, one complete run per file. 5,000 nodes, 32 MiB per file, catalog footer up to 64 KiB, one directory level below the chosen root. Browser preview request limit: 16 MiB including JSON encoding. Use `serve --dir` for larger local files.
-- DAG canvas up to 200 nodes; use the table or waterfall beyond that. Up to 5,000 emitted edits per field; the drawer shows at most 3,000 aligned rows. Long line sequences fall back to an enclosing replacement. Use full JSON for exact inspection. JavaScript numeric display has finite precision; encode very large opaque numeric identifiers as strings.
+- For stored traces and browser imports, TraceDiff v1 JSONL, one complete run per file. The `otel` command separately accepts two OTLP/JSON documents. 5,000 nodes, 32 MiB per file, catalog footer up to 64 KiB, one directory level below the chosen root. Browser preview request limit: 16 MiB including JSON encoding. Use `serve --dir` for larger local files.
+- Beyond 16 nodes or 36 edges, the graph starts with one selected node and up to three direct neighbors per side. Search by name or ID; full graph available up to 200 nodes and 400 edges. The table and waterfall remain available. Up to 5,000 emitted edits per field; the drawer shows at most 3,000 aligned rows. Long line sequences fall back to an enclosing replacement. Use full JSON for exact inspection. JavaScript numeric display has finite precision. The standalone viewer rejects unsafe integers; encode very large opaque numeric identifiers as strings.
 - No distributed collector, background upload, database, live instrumentation of other processes or semantic LLM verdict. Sampling and interpretation remain under application control.
+
+## 7. Troubleshooting / 排查
+
+| Symptom | Check |
+|---|---|
+| No new comparison | Check the terminal and the watch status. Syntax errors and a source edit mid-run do not publish a new trace. Run the entry point once without TraceDiff. |
+| Unexpected baseline | Use the same `--dir`, `--root`, working directory, input and `--case`. Watch selects the immediately preceding record of this case. Normal browsing prefers a different version. |
+| No source or I/O | Re-run both sides with the same `--source` and/or `--io` flags, if appropriate. They do not recover omitted values from old files. |
+| Hotspots vary | Compare repeated runs under similar load, use a minimum delta, and verify without line tracing. |
+| Port busy | Add `--port 0` and use the printed loopback URL. |
+| Stop or reset | Press Ctrl+C. Move your own trace directory aside to start a clean comparison. The profiler does not rewrite tracked files; side effects of the target script are separate. |

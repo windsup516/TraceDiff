@@ -1,230 +1,206 @@
 <div align="center">
-  <img src="frontend/public/mark.svg" width="58" alt="TraceDiff">
+  <img src="frontend/public/mark.svg" width="56" alt="TraceDiff">
   <h1>TraceDiff</h1>
-  <p><strong>像看代码 Diff 一样，读懂系统运行时的变化。</strong><br>
-  Diff the execution, not just the code.</p>
-  <p><b>Python 3.10+</b>　·　<b>Zero runtime dependencies</b>　·　<b>Offline</b>　·　<b>MIT</b></p>
-  <p><a href="#start">快速开始</a>　·　<a href="#checkout">真实计算案例</a>　·　<a href="#ci">CI</a>　·　<a href="#english">English</a>　·　<a href="docs/guide.md">Reference</a></p>
+  <p><strong>改一行代码，看见哪一步变慢了、哪个结果变了、哪条分支根本没跑。</strong><br>
+  Save an edit. See which steps ran, what changed, and where the time went.</p>
+  <p><a href="https://windsup516.github.io/TraceDiff/?demo=compute&amp;lang=zh"><b>在线体验</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
+  <p><a href="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml"><img src="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>　Python 3.10+　·　No runtime dependencies　·　MIT</p>
 </div>
 
-![TraceDiff · 网关升级，路由耗时增加 60%，模型输出两个字段变化](docs/screenshots/overview-zh.png)
+[![TraceDiff · 电费计算的三处修改与五个执行节点](docs/screenshots/compute-zh.png)](https://windsup516.github.io/TraceDiff/?demo=compute&lang=zh)
 
-**上线前总耗时只增加 12%，为什么路由慢了 60%？同样的模型输入，究竟是哪个字段变了？** TraceDiff 对齐两次本地运行，找出变更节点、上下游关系、输入输出和耗时差异。你不需要为一次回归排查先搭一套监控平台。
+**TraceDiff 把两次运行放在同一张图上。** 适合算账、数据处理、优化算法、后端接口和 AI Agent。普通 Python 脚本无需加装饰器；其他语言可以对比 OpenTelemetry 导出的两次调用链。无需账户、数据库、Docker 或模型密钥。
 
-<a id="start"></a>
-## 一条命令启动
+## 从哪里开始？
 
-在克隆或解压后的仓库根目录，使用 Python 3.10 或更新版本：
+| 我想…… | 最短路径 |
+|---|---|
+| 先看效果 | 点开 [电费计算](https://windsup516.github.io/TraceDiff/?demo=compute&lang=zh) · [网关升级](https://windsup516.github.io/TraceDiff/?demo=gateway&lang=zh) · [429 降级](https://windsup516.github.io/TraceDiff/?demo=429&lang=zh) |
+| 离线看报告 | 下载 [TraceDiff.html](https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html)，双击即可。可拖入两份 TraceDiff JSONL，在浏览器内对比 |
+| 分析自己的程序 | 把 [TraceDiff-0.2.0.pyz](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz) 放到项目目录，用项目自己的 Python 运行下面的命令 |
 
 ```bash
-python3 -m tracediff demo
+python3 TraceDiff-0.2.0.pyz watch --lines main.py
 ```
 
-macOS 也可双击 [TraceDiff.command](TraceDiff.command)，自动选择空闲端口。仅有单文件包时，运行 `python3 TraceDiff-0.1.0.pyz demo` 即可。
+把 `main.py` 换成你的计算入口。首次运行自动打开本地看板。保存入口或它导入的本地 Python 文件，TraceDiff 就用新进程重跑，对比最近两次记录。可以暂停跟随、任选历史版本。按 **Ctrl+C** 停止。
 
-默认命令让浏览器自动打开 [127.0.0.1:8765](http://127.0.0.1:8765/)。Windows 可用 `py -3 -m tracediff demo`。端口已占用时加 `--port 0`；不自动打开浏览器加 `--no-open`。用 Ctrl+C 停止。
+**请使用可重复执行的测试入口。** 保存会真实执行脚本，包括写文件、发请求等操作。「暂停跟随」只暂停画面更新，不会停止执行。默认保留函数名、行号、代码指纹和计时，不保存源码正文或参数。需要看代码和结果时，在脚本名前加 `--source --io`。
 
-**无需 pip、Node.js、Docker、数据库、模型密钥或外网**。前端和字体已经随代码打包。只有修改前端时才需要 Node.js。
+### 从源码试一次
 
-| 入口 | 能直接验证什么 |
-|---|---|
-| 网关升级 | 200 → 224 ms；新增 12 ms 网关，路由 20 → 32 ms；点「模型推理」查看两个变化字段 |
-| DEMO → 429 降级 | 查看错误栈、降级响应和未执行的路由/推理。更快不一定代表更好 |
-| 优先排查 | 定位错误、最大绝对耗时回退和已记录输入相同但输出不同的节点 |
-| 耗时瀑布 | 对齐请求起点，看到并行、嵌套和等待，不把各节点耗时相加 |
-| 趋势分析 | 同一场景取两版各最近 N 次运行，比较 P50、P95、样本数、失败数 |
-| 导入 JSONL / 导出报告 | 两份本地文件临时对比；Markdown 不含 IO 正文，JSON 含完整记录 |
+在克隆或解压后的仓库根目录执行，**不需要先安装**。Windows 可将 `python3` 换成 `py -3`。
 
-演示数据是**确定性模拟数据**，不会访问真实模型。右上角可以切换中英文、深浅色。
+```bash
+python3 -m tracediff watch --lines --source --io examples/energy.py
+```
+
+把 [energy.py](examples/energy.py) 的 `cents_per_kwh = 50` 改为 `55` 并保存。点 **usage_fee → 输出** 看三次调用；再点 **代码与耗时 → 直接调用方 → 输出** 看账单。改回 `50` 即可观察恢复。只看内置示例可运行 `python3 -m tracediff demo --port 0`，macOS 也可双击 [TraceDiff.command](TraceDiff.command)。
+
+## 同一张账单，三种不同的修改
+
+内置电费案例由[两次实际 Python 执行](scripts/compute_example.py)生成，使用示例读数，不是客户数据。三块电表分别用了 80、100、60 度电。
+
+| 改动 | 看板证据 | 如何决策 |
+|---|---|---|
+| `usage_fee` · 电价从 0.50 调到 0.55 元 | 同样输入调用 3 次，金额分别增加 4、5、3 元；`invoice` 的 `price_cents` 从 12980 变为 14180 | 核对这 12 元是不是预期调价 |
+| `peak_wh` · 重复求和改为前缀和 | 峰值仍是 5490 Wh；这次记录从 5.934 降到 2.045 ms | 用更多输入和重复运行验证优化 |
+| `night_rebate` · 夜间优惠也改了 | 两次都未启用夜间方案，没有耗时可比 | 增加 `night_plan=True` 的测试，别把没跑当作没问题 |
+
+![用电费用：修改行、命中次数、每次调用、函数耗时和调用方](docs/screenshots/charge-zh.png)
+
+**看耗时要分清口径。** 累计耗时包含子函数，自身耗时扣除已跟踪的子函数；总耗时单独计时，不能把父子节点相加。逐行跟踪有开销，单次结果不等于性能保证。可用最小毫秒差过滤抖动，用趋势页比较同场景多次运行的 P50 / P95。
 
 <details>
-<summary>展开查看：逐字段 Diff、429 与异常栈</summary>
+<summary>更多截图：热点代码、多模型网关、字段差异、429 降级</summary>
 
-![输出逐字段变化和忽略规则](docs/screenshots/io-zh.png)
-![A rate limit triggers a fallback](docs/screenshots/fallback-en.png)
-![Captured exception in the selected node](docs/screenshots/error-en.png)
+![峰值计算的行级耗时](docs/screenshots/peak-zh.png)
+![网关：总耗时只增 12%，路由却增了 60%](docs/screenshots/overview-zh.png)
+![模型输出中两处字段变化](docs/screenshots/io-zh.png)
+![429 降级与跳过的节点](docs/screenshots/fallback-en.png)
+![异常栈](docs/screenshots/error-en.png)
+
+网关为确定性模拟场景，不访问模型。绿色表示规则内一致，黄色表示变更，蓝色为新增，灰色虚线表示目标未观察到，红色为执行报错。单次未执行不等同于删除源码。默认同时严格超过 20% 和 0 ms 才报耗时回退。
 
 </details>
 
-<a id="checkout"></a>
-## 实际案例：一次多收 6 元的运费回归
+## 和现有工具怎么选？
 
-[结算样例](examples/checkout.py) 运行的是实际 Python 价格计算逻辑，不读取预制结论。用整数分表示金额，分别覆盖低于、等于、高于 100 元的订单。候选版本把包邮条件从 `>=` 误写成 `>`。
+| 工具 | 更适合 | 选择 TraceDiff 的理由 |
+|---|---|---|
+| [cProfile / pstats](https://docs.python.org/3/library/profile.html) | 分析 Python 函数调用次数与热点 | 希望把两版的代码修改、逐行计时、调用图和返回值放在一起看 |
+| [Langfuse](https://github.com/langfuse/langfuse) | 团队管理提示词、追踪 LLM 应用、评估实验 | 只想在本地判断一次普通程序修改的影响，不想为此部署服务 |
+| [Opik](https://github.com/comet-ml/opik) | Agent 追踪、数据集实验、自动评价与线上监控 | 要先在一个可重复的入口上快速定位具体函数与变化字段 |
+| [Phoenix](https://github.com/Arize-ai/phoenix) | 基于 OpenTelemetry 的 AI 追踪、数据集与评估 | 已有两份 OTLP/JSON 导出，想离线对比步骤与拓扑，不需要常驻后端 |
 
-```bash
-python3 -m examples.checkout --with-fix
-python3 -m tracediff suite baseline candidate --dir .tracediff/checkout
-```
+这些平台也有实验和比较能力。TraceDiff 的取舍是**让一次本地改动的反馈更直接**，而不是替代生产监控、团队协作、分布式采集或模型质量评估。
 
-第二条命令**预期退出 1**。只有恰好 100 元时才会错误收取 600 分。运费节点输入没变、输出变了，订单总额随后跟着变。输出应包含：
+## 三种接入方式
 
-```text
-Case         State  Failed checks  Inspect first
-above-limit  pass   —              —
-below-limit  pass   —              —
-exact-limit  fail   output         shipping
-3 cases · 1 failed
-```
+1. **普通 Python 程序**：`watch` 保存后重跑，`run` 仅运行一次。自动分析限于主线程及静态发现的项目内 Python 文件。C/C++ 扩展、GPU 内核、其他线程或进程内部不会自动展开。
+2. **其他语言的系统**：有 [OTLP/JSON](docs/guide.md#otel) 时用 `otel`。每个文件一条完整 trace，按 span 比较，不会自动读取其他语言的源码。也可按 [JSONL 规范](docs/schema.json) 直接写运行记录。
+3. **后端和 Agent**：在目标环境安装 [wheel](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/tracediff-0.2.0-py3-none-any.whl) 或从仓库运行 `python3 -m pip install .`，用 [Python SDK](docs/guide.md#sdk) 标记业务节点，或使用 [ASGI 采样](docs/guide.md#asgi)。
 
 ```bash
-python3 -m tracediff suite baseline fixed --dir .tracediff/checkout
-python3 -m tracediff serve --dir .tracediff/checkout
+# 通用示例：配送路径计算新增路况检查，路线步骤 20 → 32 ms，距离增加 220 米
+python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --io
 ```
 
-第一条预期退出 0。看板上选择 `exact-limit` 场景的 `baseline` 和 `candidate`，点击运费计算，可核对 `/fee_cents: 0 → 600`。这是可复现的故障示例，不是某线上商户的数据。
-
-## 接入自己的 Python 项目
-
-在目标项目的虚拟环境中安装本仓库（从本仓库根目录执行 `python3 -m pip install .`），或者直接在本仓库根目录运行以下代码。
+<details>
+<summary>SDK 示例：不跟踪整个项目，只关注业务步骤</summary>
 
 ```python
 from tracediff import trace_node, trace_run
 
-@trace_node("Normalize", node_id="normalize")
-def normalize(text, *, trim):
-    return text.strip() if trim else text
+@trace_node("电费", node_id="fee")
+def fee(kwh, rate):
+    return kwh * rate
 
-for version in ("v1", "v2"):
-    with trace_run(version, case_id="message", strict=True):
-        message = normalize(" Hello ", trim=(version == "v2"))
-        with trace_node("Render", node_id="render", parent_id="normalize") as span:
-            span.set_input(message)
-            span.set_output({"text": message})
+for version, rate in [("v1", 50), ("v2", 55)]:
+    with trace_run(version, case_id="bill", strict=True):
+        amount = fee(240, rate)
+        with trace_node("账单", node_id="invoice", parent_id="fee") as span:
+            span.set_input(amount)
+            span.set_output({"price_cents": amount + 980})
 ```
+
+在同一工作目录启动 `python3 -m tracediff serve --port 0`。跨版本保持 `node_id` 稳定，在单次运行内唯一。嵌套会自动关联父级，多分支汇合用 `depends_on`，见[异步示例](examples/async_agent.py)。
+
+</details>
+
+### 发布前拦截回归
+
+[订单示例](examples/checkout.py)把包邮条件 `>=` 误写为 `>`，只有恰好 100 元的订单多收 6 元。对比修正前后，分别得到退出码 1 和 0：
 
 ```bash
-# 在采集时的工作目录中执行
-python3 -m tracediff list
-python3 -m tracediff serve
+python3 -m examples.checkout --with-fix
+python3 -m tracediff suite baseline candidate --dir .tracediff/checkout
+# exact-limit   fail   output   shipping
+python3 -m tracediff suite baseline fixed --dir .tracediff/checkout
+# 3 cases · 0 failed
 ```
 
-- **一次请求一个 `trace_run`。** 单独使用 `@trace_node(name="...", version="v1")` 也可自动创建运行。
-- **跨版本稳定、运行内唯一的 `node_id`。** 不用 UUID 对齐节点。插入网关不会让后续节点全部消失。
-- 嵌套调用自动关联父级；平级流水线显式写 `parent_id`，多分支汇合用 `depends_on`。见[异步示例](examples/async_agent.py)。
-- 默认目录 `.tracediff/traces`。用 `directory=` 或 `TRACEDIFF_DIR` 更改；读端用 `--dir` 指向一致的目录。
-- FastAPI / Starlette 等应用可以直接套用[纯 ASGI 中间件](docs/guide.md#asgi)，支持采样，默认只保留元数据。
+`diff` 比较两个运行 ID 或文件，`suite` 比较多用例，`trends` 比较多次采样。可拦截报错、慢节点、输出变化、修改行未命中等。[CLI、策略和 HTTP API](docs/guide.md#cli)
 
-<a id="ci"></a>
-## 把回归检查放在合并之前
-
-```bash
-# 演示：退出 1，因为路由回退且输出字段漂移
-python3 -m tracediff diff demo-v1 demo-v2 --demo --threshold 20 \
-  --min-delta-ms 2 --fail-on error,latency,output --format markdown
-
-# CI：同一版本对下，为每个 case 选择最新的完整运行
-python3 -m tracediff suite baseline candidate --dir .tracediff/checkout \
-  --fail-on missing,error,output,warning --format markdown
-
-# 演示：同一场景各取最近 20 条，区分单次波动与分位数回退
-python3 -m tracediff trends v1 v2 --demo --case chat-normal --limit 20
-```
-
-`diff` 支持文件路径和运行 ID；`--ignore '/output/items/*/timestamp'` 可重复。`0` 成功，`1` 命中门禁，`2` 参数、数据或读取错误。`suite` 默认拦截用例缺失、报错、输出漂移和警告；`diff` 与 `trends` 默认报告但不拦截。详见[命令与数据手册](docs/guide.md)。
-
-### 颜色与判断
-
-| 状态 | 含义 |
-|---|---|
-| 绿色 · 一致 | 没有计入规则的变化。微小抖动、性能提升仍显示精确数值；`exact_match` 另行标记 |
-| 黄色 · 变更 | 输入、输出、上游、名称变化，异常恢复或耗时回退 |
-| 蓝色 · 新增 | 只有目标执行了这个节点 |
-| 灰色虚线 · 移除 | 目标没有执行该节点，不表示源码被删除 |
-| 红色 · 报错 | 目标节点抛错，优先于新增；被捕获的异常不一定表示整次请求失败 |
-
-同时严格超过百分比阈值（默认 20%）与绝对阈值（默认 0 ms）才触发耗时回退。非零除以零不伪造百分比。总耗时来自真实运行计时，不是子节点求和。
-
-### 本地优先，不等于自动匿名
-
-**普通 SDK 默认采集 IO。** 对生产流量先使用 `TRACEDIFF_CAPTURE=metadata` 或 `trace_run(..., capture="metadata")`。常见敏感键会尝试遮蔽，但自由文本、标识符和异常栈可能仍含私人信息。忽略规则不是脱敏。不要提交 `.tracediff/`，分享前复核导出物。
-
-本地服务只监听回环地址，不是多租户托管系统。采集会产生同步文件 IO；建议先用测试、预发或小比例抽样，按自己的负载测开销并设置保存周期。详见 [SECURITY.md](SECURITY.md)。
+**数据留在本地，不代表可以随意分享。** 默认目录 `.tracediff/traces`。普通 SDK 默认记录 IO，敏感场景优先用 `capture="metadata"`；自动分析则默认不采集 IO 正文。JSON 可能含源码、参数和异常，Markdown 仍含文件名和标识符。请勿提交记录目录。[隐私与边界](SECURITY.md)
 
 ## 架构 / Architecture
 
 ```mermaid
 flowchart LR
-    A["Python · sync / async / ASGI"] --> B["trace_run + trace_node"]
-    B --> C["Atomic local JSONL"]
-    C --> D["Validate · align by node_id"]
-    D --> E["DAG · I/O · latency"]
-    E --> F["CLI · CI gates"]
-    E --> G["Local HTTP API"]
-    G --> H["React Flow · waterfall · drawer"]
-    C --> I["Matched cases · P50 / P95"]
-    I --> F
-    I --> G
+    A["Python run / watch"] --> B["Source index + function profile"]
+    B --> D["Local JSONL"]
+    C["SDK / ASGI"] --> D
+    D --> F["Validate and align by stable ID"]
+    E["OTLP/JSON pair"] --> F
+    F --> G["Code · topology · I/O · timing"]
+    G --> H["CLI / CI"]
+    G --> I["Loopback API"]
+    I --> J["React Flow dashboard"]
+    D --> K["Offline HTML · in-browser diff"]
+    K --> J
 ```
 
-[本地验证与采集开销](docs/verification.md) · [架构细节](docs/architecture.md) · [单行 JSON Schema](docs/schema.json) · [开发与测试](CONTRIBUTING.md) · [许可证](LICENSE)
+[设计与判定规则](docs/architecture.md) · [验收及开销](docs/verification.md) · [使用手册](docs/guide.md) · [贡献指南](CONTRIBUTING.md) · [MIT](LICENSE)
 
 ---
 
 <a id="english"></a>
 ## English
 
-**TraceDiff is a local regression workbench for Python services and AI agents.** Compare an execution before and after a change, see where the DAG diverged, and inspect payloads and latency side by side. It is a focused comparison tool, not a hosted observability stack.
+**TraceDiff compares executions before and after a code edit.** Follow a calculation from changed lines to call counts, per-step costs, and differences in the final result. No account, database, Docker, model key or runtime package dependency.
 
-![TraceDiff — compare local traces in English](docs/screenshots/overview-en.png)
+[Try the live demo](https://windsup516.github.io/TraceDiff/?demo=compute&lang=en) · [Download the offline HTML](https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html) · [Portable Python profiler](https://github.com/windsup516/TraceDiff/releases/download/v0.2.0/TraceDiff-0.2.0.pyz)
 
-### Quick start
+[![Electrical billing: three source edits, five executed steps](docs/screenshots/compute-en.png)](https://windsup516.github.io/TraceDiff/?demo=compute&lang=en)
 
-From a checkout or extracted source archive, using Python 3.10+:
+### Watch an ordinary script
+
+Put the portable file next to a trusted, repeatable entry point. Use the project's own Python 3.10+ interpreter:
 
 ```bash
-python3 -m tracediff demo
+python3 TraceDiff-0.2.0.pyz watch --lines main.py
 ```
 
-No package install, API key, database, Docker, Node.js or network access is needed. Open [127.0.0.1:8765](http://127.0.0.1:8765/) and use the language icon in the top bar for English. Add `--port 0` to select an available port and `--no-open` to suppress the browser. Stop with Ctrl+C.
+The first run opens a local dashboard. Saving the entry point or a discovered local import starts a fresh process and compares the latest two records. Pausing the view does **not** pause execution. Stop with Ctrl+C. Use `run` for a single execution. Source text and I/O are opt-in.
 
-If you have the portable build, run `python3 TraceDiff-0.1.0.pyz demo` instead. For the SDK, install the wheel or run `python3 -m pip install .` from the source root.
+From a clone or extracted source archive, try the built-in example without installing anything:
 
-### What to try
+```bash
+python3 -m tracediff watch --lines --source --io examples/energy.py
+```
 
-1. **Gateway upgrade.** Wall time rises from 200 to 224 ms. A 12 ms gateway is new; routing goes from 20 to 32 ms. Select **Model inference**: two output fields differ with identical recorded inputs.
-2. **429 fallback.** Switch the DEMO menu. A failed node, an added fallback and two skipped steps explain why a shorter trace is not necessarily better.
-3. **Trends.** Compare recent runs of the same case across versions using sample counts, error counts, P50 and P95. These are descriptive signals, not significance tests.
-4. **Import.** Open two local TraceDiff JSONL files for an in-memory comparison. Export a Markdown summary without payloads, or a full JSON report. The bundled demo is synthetic.
+Change `cents_per_kwh = 50` to `55` and save. Open **usage_fee → Output**, then **Code & timing → Direct callers → Invoice → Output**. Three calls account for an increase of 1,200 cents. The bundled comparison also changes the peak calculation without changing its result and edits a night discount that neither run exercised. Timings are examples from one machine, not speedup guarantees.
 
-### Reproduce a real calculation regression
+![Changed lines, hits, self time and caller impact](docs/screenshots/charge-en.png)
+
+<details>
+<summary>See the peak calculation and the API gateway</summary>
+
+![Peak demand implementation](docs/screenshots/peak-en.png)
+![Gateway upgrade](docs/screenshots/overview-en.png)
+
+</details>
+
+### Which workflow fits?
+
+- **Python development:** no source edits required for profiling. Track the main thread and statically discovered local Python files. Native code, GPU kernels, workers and subprocesses are not individually profiled. Inclusive time includes children; self time excludes observed children. Do not add overlapping times. Use repeated samples and the P50/P95 view to investigate noise.
+- **Services in other languages:** `python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --io` compares two complete exported traces. It does not infer source-level changes from spans. See [OTLP mapping](docs/guide.md#otel).
+- **Backends and AI agents:** use the [SDK](docs/guide.md#sdk) for stable domain nodes or [sample ASGI requests](docs/guide.md#asgi). The [gateway](https://windsup516.github.io/TraceDiff/?demo=gateway&lang=en) and [429 fallback](https://windsup516.github.io/TraceDiff/?demo=429&lang=en) are synthetic. Run `python3 -m tracediff demo --port 0` locally.
+- **Offline review:** double-click `TraceDiff.html` and open two complete TraceDiff JSONL files. It contains the demo, fonts, dashboard and browser comparator. No API or CDN is needed. Only the Python tools run scripts.
+- **CI:** compare two runs, a set of matched cases, or repeated version cohorts. Exit codes: 0 success, 1 failed policy, 2 invalid data or arguments for comparison commands.
 
 ```bash
 python3 -m examples.checkout --with-fix
-python3 -m tracediff suite baseline candidate --dir .tracediff/checkout
-# Expected exit 1: shipping erroneously charges 600 cents at exactly 100.00.
-python3 -m tracediff suite baseline fixed --dir .tracediff/checkout
-# Expected exit 0: all three cases pass.
+python3 -m tracediff suite baseline candidate --dir .tracediff/checkout  # 1: shipping +600 cents
+python3 -m tracediff suite baseline fixed --dir .tracediff/checkout      # 0: all three pass
+python3 -m tracediff diff energy-v1 energy-v2 --demo --format markdown
 ```
 
-The [checkout example](examples/checkout.py) executes the code rather than reading canned results. The shipping node sees identical inputs but emits a different fee. Its downstream total changes too. **Inspect first** highlights evidence, not guaranteed causation.
+**Compared with other tools:** [cProfile](https://docs.python.org/3/library/profile.html) is a good first choice for CPU hotspots. [Langfuse](https://github.com/langfuse/langfuse), [Opik](https://github.com/comet-ml/opik) and [Phoenix](https://github.com/Arize-ai/phoenix) support broader AI tracing, evaluation or experiment workflows. Choose TraceDiff for a focused local feedback loop across source edits, timings and outputs. It is not a production telemetry backend.
 
-### Capture, compare, automate
+**Privacy:** automatic profiling defaults to metadata. The regular SDK defaults to full capture; prefer `capture="metadata"` for sensitive traffic. Inspect reports before sharing, especially JSON exports. Keep the server on loopback and set a retention policy.
 
-```python
-from tracediff import trace_node, trace_run
+[Reference](docs/guide.md) · [Architecture](docs/architecture.md) · [Schema](docs/schema.json) · [Verification](docs/verification.md) · [Contributing](CONTRIBUTING.md) · [Privacy](SECURITY.md)
 
-@trace_node("Score", node_id="score")
-def score(x):
-    return x * 2
-
-with trace_run("v1", case_id="price"):
-    score(10)
-with trace_run("v2", case_id="price"):
-    score(12)
-```
-
-Run `python3 -m tracediff serve` in the same directory. Use one run per request and one stable ID per logical node. Nested spans inherit a parent. Declare sequential edges with `parent_id` and additional join dependencies with `depends_on`. See [async fan-out](examples/async_agent.py) and [ASGI sampling](docs/guide.md#asgi).
-
-```bash
-python3 -m tracediff diff base.jsonl target.jsonl --threshold 20 \
-  --min-delta-ms 2 --ignore '/output/created_at' --fail-on error,latency,output
-python3 -m tracediff trends v1 v2 --case price --limit 20 --fail-on regression
-```
-
-Exit codes: **0** success, **1** policy failed, **2** invalid request or data. A regression requires exceeding both bounds, using unrounded values. Green means no scored change, amber means changed, blue means target-only, dashed gray means not observed in the target, and red means failed. The dashboard never sums overlapping spans.
-
-**Privacy:** the regular SDK records payloads by default. Prefer `capture="metadata"` on sensitive traffic. Built-in key redaction is best effort. Review identifiers, free text, stack traces and exports. Use a private directory, sample requests, plan retention, and keep the dashboard on loopback.
-
-[Reference](docs/guide.md) · [Architecture](docs/architecture.md) · [Schema](docs/schema.json) · [Contributing](CONTRIBUTING.md) · [Privacy](SECURITY.md)
-
-MIT for original code. Bundled UI libraries and fonts retain their [own notices](tracediff/static/THIRD_PARTY_LICENSES.md), including the [Inter font license](tracediff/static/INTER-LICENSE.txt).
+MIT for original code. Bundled libraries and fonts retain their [notices](tracediff/static/THIRD_PARTY_LICENSES.md) and [Inter license](tracediff/static/INTER-LICENSE.txt).

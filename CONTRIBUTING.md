@@ -27,6 +27,7 @@ The Vite dev server proxies `/api` to loopback port 8765. Changes to TypeScript 
 # From frontend/
 npm run format
 npm run build
+npm run standalone
 npx playwright install chromium
 npm test
 ```
@@ -39,10 +40,16 @@ Tests start a separate loopback dashboard. Set `TRACEDIFF_E2E_PORT` if needed or
 # From the repository root
 python3 -m build
 python3 scripts/portable.py
-python3 dist/TraceDiff-0.1.0.pyz demo --no-open
+python3 dist/TraceDiff-0.2.0.pyz demo --no-open
 ```
 
+`npm run standalone` writes `dist/TraceDiff.html` (from the repository root). Run this before browser tests. The downloaded HTML has a separate in-browser comparator; keep public report structures and thresholds in sync with Python and test both code paths. CI deploys only the resulting HTML, never a trace folder. The Pages step is limited to the upstream repository's main branch.
+
 The portable file serves the bundled dashboard without writing assets to disk. The wheel installs the SDK and CLI. Verify both from a clean directory. The source tree includes demo fixtures and GUI screenshots; do not replace them with non-public data.
+
+### Public demo data
+
+`python3 -m scripts.compute_example` regenerates both electricity traces in place, executing the public entry in a temporary directory. It stores code snippets and sample arguments. Timings will vary by system. Run it only when intentionally refreshing the bundled example, then check the diff, screenshot labels and documented metrics. The OTLP documents in `examples/otel/` are synthetic.
 
 ## Review checklist
 

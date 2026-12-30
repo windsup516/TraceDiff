@@ -1,0 +1,644 @@
+/**
+ * The serverless edition only. No file bytes or diff results leave this process.
+ * Python is the reference CLI/CI engine. Cross-runtime tests check the public wire format.
+ */
+import { diffLines, diffArrays } from 'diff'
+import type { CodeEdit } from './types'
+import type {
+  Config,
+  EdgeData,
+  Item,
+  Json,
+  Meta,
+  Op,
+  Preview,
+  RawNode,
+  Report,
+  Stats,
+  Timing,
+} from './types'
+
+type Identity = { schema_version: 1; type: string; version: string; case_id: string; run_id: string }
+type RecordNode = RawNode & Identity
+type Run = { meta: Meta & Identity; nodes: RecordNode[] }
+declare const __TRACEDIFF_SAMPLES__: Run[]
+const runs = __TRACEDIFF_SAMPLES__.sort(
+  (a, b) => Date.parse(b.meta.started_at) - Date.parse(a.meta.started_at),
+)
+const MAX_EDITS = 5000
+const fail = (code: string): never => {
+  throw new Error(code)
+}
+const allowedId = (v: unknown) =>
+  typeof v === 'string' && v.trim().length > 0 && v.length <= 512 && !/[\u0000-\u001f\u007f]/.test(v)
+const goodTime = (n: number) =>
+  Number.isFinite(n) &&
+  n >= 0 &&
+  Number.isSafeInteger(Math.round(n * 1000)) &&
+  Math.round(n * 1000) / 1000 === n
+const pred = (n: RawNode | null) =>
+  n ? [...(n.parent_id == null ? [] : [n.parent_id]), ...(n.depends_on || [])].sort() : []
+const has = (s: unknown, key: string) => typeof s === 'object' && s !== null && Object.hasOwn(s, key)
+const natural = (value: number) => Number.isSafeInteger(value) && value >= 0
+const positive = (value: number) => natural(value) && value > 0
+
+// JSON.parse accepts duplicate keys. Check object scopes before comparing so a
+// repeated payload field cannot silently replace an earlier value.
+function parseRow(line: string) {
+  const obj = JSON.parse(line)
+  const stack: Set<string>[] = []
+  for (const match of line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    const token = match[0]
+    if (token === '{') stack.push(new Set())
+    else if (token === '}') stack.pop()
+    else if (token.endsWith(':')) {
+      const key = JSON.parse(token.slice(0, -1))
+      const scope = stack.at(-1)!
+      if (scope.has(key)) fail('DUPLICATE_KEY')
+      scope.add(key)
+    }
+  }
+  return obj
+}
+
+function checkJson(x: unknown, d = 0) {
+  if (d > 64) fail('NESTING_LIMIT')
+  if (
+    typeof x === 'number' &&
+    (!Number.isFinite(x) || (Number.isInteger(x) && !Number.isSafeInteger(x)))
+  )
+    fail('UNSAFE_NUMBER: use the Python CLI or string IDs')
+  if (x && typeof x === 'object') for (const v of Object.values(x)) checkJson(v, d + 1)
+}
+
+function read(text: string): Run {
+  const lines = text.split(/\r?\n/)
+  if (lines.at(-1) === '') lines.pop()
+  if (!lines.length) fail('INCOMPLETE_RUN')
+  if (lines.length > 5001) fail('RUN_TOO_LARGE')
+  const rows = lines.map((line, i) => {
+    let obj
+    try {
+      obj = parseRow(line)
+    } catch {
+      fail('INVALID_JSONL · line ' + (i + 1))
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) fail('INVALID_RECORD')
+    checkJson(obj)
+    return obj
+  })
+  const meta = rows.pop() as Run['meta']
+  if (meta.type !== 'run_end') fail('INCOMPLETE_RUN')
+  if (meta.node_count !== rows.length) fail('NODE_COUNT_MISMATCH')
+  if (
+    !goodTime(meta.duration_ms) ||
+    typeof meta.started_at !== 'string' ||
+    !Number.isFinite(Date.parse(meta.started_at)) ||
+    !/(Z|[+-]\d\d:\d\d)$/.test(meta.started_at)
+  )
+    fail('INVALID_RUN_END')
+  for (const row of [...rows, meta]) {
+    if (row.schema_version !== 1) fail('UNSUPPORTED_SCHEMA_VERSION')
+    for (const k of ['run_id', 'version', 'case_id'] as const) {
+      if (!allowedId(row[k]) || row[k] !== meta[k]) fail('INVALID_' + k.toUpperCase())
+    }
+    if (!['ok', 'error'].includes(row.status)) fail('INVALID_STATUS')
+  }
+  const ids = new Set<string>(),
+    degree = new Map<string, number>(),
+    children = new Map<string, string[]>()
+  const symbols = new Set<string>()
+  for (const n of rows as RecordNode[]) {
+    if (n.type !== 'node' || !allowedId(n.node_id) || !allowedId(n.name)) fail('INVALID_NODE')
+    if (ids.has(n.node_id)) fail('DUPLICATE_NODE_ID')
+    if (n.parent_id !== null && !allowedId(n.parent_id)) fail('INVALID_PARENT')
+    if (n.depends_on !== undefined && (!Array.isArray(n.depends_on) || !n.depends_on.every(allowedId)))
+      fail('INVALID_PARENT')
+    if (
+      n.capture_warnings !== undefined &&
+      (!Array.isArray(n.capture_warnings) || !n.capture_warnings.every(allowedId))
+    )
+      fail('INVALID_CAPTURE_WARNINGS')
+    if (!goodTime(n.latency_ms) || !Number.isSafeInteger(n.start_us) || n.start_us < 0)
+      fail('INVALID_LATENCY')
+    if (!has(n, 'input') || !has(n, 'output')) fail('MISSING_FIELD')
+    if (n.tags !== undefined && (!n.tags || typeof n.tags !== 'object' || Array.isArray(n.tags)))
+      fail('INVALID_TAGS')
+    const p = n.profile
+    if (
+      p !== undefined &&
+      (!p ||
+        !allowedId(p.file) ||
+        !allowedId(p.code_hash) ||
+        ![p.calls, p.line, p.end_line].every(positive) ||
+        p.end_line < p.line ||
+        !natural(p.io_count) ||
+        (p.max_call !== undefined && (!positive(p.max_call) || p.max_call > p.calls)) ||
+        (p.call_us !== undefined &&
+          (!Array.isArray(p.call_us) ||
+            p.call_us.length > Math.min(p.calls, 128) ||
+            !p.call_us.every(natural))) ||
+        p.io_count > p.calls ||
+        !p.callers ||
+        typeof p.callers !== 'object' ||
+        Array.isArray(p.callers) ||
+        !Object.entries(p.callers).every(([k, v]) => allowedId(k) && positive(v)) ||
+        ![p.self_ms, p.mean_ms, p.max_ms].every(goodTime) ||
+        !Array.isArray(p.intervals) ||
+        p.intervals.length > 128 ||
+        !Array.isArray(p.line_metrics) ||
+        !p.line_metrics.every(
+          (x) => Array.isArray(x) && x.length === 3 && positive(x[0]) && positive(x[1]) && natural(x[2]),
+        ) ||
+        new Set(p.line_metrics.map((row) => row[0])).size !== p.line_metrics.length ||
+        !p.intervals.every((x) => Array.isArray(x) && x.length === 2 && x.every(natural)))
+    )
+      fail('INVALID_PROFILE')
+    if (
+      n.source_index !== undefined &&
+      (!Array.isArray(n.source_index) ||
+        !n.source_index.every(
+          (s) =>
+            s &&
+            allowedId(s.id) &&
+            allowedId(s.name) &&
+            allowedId(s.file) &&
+            allowedId(s.hash) &&
+            positive(s.line) &&
+            positive(s.end_line) &&
+            s.end_line >= s.line &&
+            Array.isArray(s.lines) &&
+            s.lines.every(
+              (x) =>
+                Array.isArray(x) &&
+                (x.length === 2 || x.length === 3) &&
+                positive(x[0]) &&
+                x[0] >= s.line &&
+                x[0] <= s.end_line &&
+                allowedId(x[1]) &&
+                (x[2] === undefined || typeof x[2] === 'string'),
+            ),
+        ))
+    )
+      fail('INVALID_SOURCE')
+    for (const s of n.source_index || []) {
+      if (symbols.has(s.id)) fail('INVALID_SOURCE')
+      symbols.add(s.id)
+    }
+    if (
+      n.status === 'error'
+        ? !n.error ||
+          n.output !== null ||
+          [n.error.type, n.error.message, n.error.stack].some((x) => typeof x !== 'string')
+        : n.error !== null
+    )
+      fail('INVALID_ERROR')
+    const parents = pred(n)
+    if (new Set(parents).size !== parents.length) fail('DUPLICATE_PARENT')
+    if (parents.includes(n.node_id)) fail('SELF_REFERENCE')
+    ids.add(n.node_id)
+    degree.set(n.node_id, parents.length)
+    for (const p of parents) {
+      if (!children.has(p)) children.set(p, [])
+      children.get(p)!.push(n.node_id)
+    }
+  }
+  if ([...children.keys()].some((k) => !ids.has(k))) fail('MISSING_PARENT')
+  const roots = [...ids].filter((k) => !degree.get(k))
+  for (const k of roots) {
+    for (const c of children.get(k) || []) {
+      degree.set(c, degree.get(c)! - 1)
+      if (!degree.get(c)) roots.push(c)
+    }
+  }
+  if (roots.length !== ids.size) fail('CYCLE')
+  return { meta, nodes: rows }
+}
+
+function timing(a: number | undefined, b: number | undefined, cfg: Config) {
+  const bounds = { threshold_pct: cfg.threshold_pct, min_delta_ms: cfg.min_delta_ms }
+  if (a == null || b == null)
+    return { ...bounds, regressed: false, delta_ms: null, delta_pct: null, trend: 'unpaired' }
+  const before = Math.round(a * 1000),
+    delta = Math.round(b * 1000) - before
+  const pct = before ? (delta * 100) / before : delta === 0 ? 0 : null
+  const regressed =
+    delta > Math.round(cfg.min_delta_ms * 1000) && (pct === null || pct > cfg.threshold_pct)
+  const trend = !delta
+    ? 'equal'
+    : delta < 0
+      ? 'faster'
+      : !before
+        ? 'from_zero'
+        : regressed
+          ? 'slower'
+          : 'within_threshold'
+  return { ...bounds, regressed, delta_ms: delta / 1000, delta_pct: pct, trend }
+}
+
+function textChanges(a: string, b: string): NonNullable<Op['lines']> {
+  const size = (s: string) => (s ? (s.match(/\n/g) || []).length + (s.endsWith('\n') ? 0 : 1) : 0)
+  const fallback: NonNullable<Op['lines']> = [
+    { op: 'replace', base: [0, size(a)], target: [0, size(b)] },
+  ]
+  if (size(a) * size(b) > 1000000) return fallback
+  const hunks = diffLines(a, b, { maxEditLength: 1500 })
+  if (!hunks) return fallback
+  const lines: NonNullable<Op['lines']> = []
+  let i = 0,
+    j = 0
+  for (const h of hunks) {
+    const nextI = i + (h.added ? 0 : h.count),
+      nextJ = j + (h.removed ? 0 : h.count)
+    const prev = lines.at(-1)
+    if (h.added && prev?.op === 'delete') {
+      prev.op = 'replace'
+      prev.target[1] = nextJ
+    } else
+      lines.push({
+        op: h.added ? 'insert' : h.removed ? 'delete' : 'equal',
+        base: [i, nextI],
+        target: [j, nextJ],
+      })
+    i = nextI
+    j = nextJ
+  }
+  return lines
+}
+
+function io(a: RecordNode | null, b: RecordNode | null, cfg: Config): Item['io_diff'] {
+  const paired = !!(a && b && ![a, b].some((r) => r.capture_warnings?.includes('METADATA_ONLY')))
+  const hidden = new Set<string>()
+  const filters = cfg.ignore.map((p) => p.split('/'))
+  const result: Item['io_diff'] = {
+    input_changed: false,
+    output_changed: false,
+    input_ops: [],
+    output_ops: [],
+    ignored: [],
+    input_truncated: false,
+    output_truncated: false,
+    comparable: paired,
+  }
+  if (!paired || !a || !b) return result
+  for (const field of ['input', 'output'] as const) {
+    if (field === 'output' && (a.status !== 'ok' || b.status !== 'ok')) continue
+    const ops: Op[] = []
+    let truncated = false
+    function walk(x: Json | undefined, y: Json | undefined, path: string) {
+      if (x === y || truncated) return
+      if (
+        x !== null &&
+        y !== null &&
+        typeof x === 'object' &&
+        typeof y === 'object' &&
+        Array.isArray(x) === Array.isArray(y)
+      ) {
+        const keys = [...new Set([...Object.keys(x), ...Object.keys(y)])]
+        if (!Array.isArray(x)) keys.sort()
+        const get = (v: object, k: string) =>
+          Object.hasOwn(v, k) ? (v as Record<string, Json>)[k] : undefined
+        for (const k of keys) {
+          walk(get(x, k), get(y, k), path + '/' + k.replaceAll('~', '~0').replaceAll('/', '~1'))
+          if (truncated) break
+        }
+        return
+      }
+      const full = '/' + field + path,
+        parts = full.split('/')
+      if (
+        filters.some((f) => f.length <= parts.length && f.every((p, i) => p === '*' || p === parts[i]))
+      ) {
+        if (hidden.size < MAX_EDITS) hidden.add(full)
+        return
+      }
+      if (ops.length >= MAX_EDITS) {
+        truncated = true
+        return
+      }
+      const op: Op = { path, op: x === undefined ? 'add' : y === undefined ? 'remove' : 'replace' }
+      if (x !== undefined) op.before = x
+      if (y !== undefined) op.after = y
+      if (typeof x === 'string' && typeof y === 'string') op.lines = textChanges(x, y)
+      ops.push(op)
+    }
+    const multi = (a.profile?.io_count || 0) > 1 || (b.profile?.io_count || 0) > 1
+    const values = (n: RecordNode) => (multi && n.profile?.io_count === 1 ? [n[field]] : n[field])
+    walk(values(a), values(b), '')
+    ops.sort((x, y) => cmp(x.path, y.path))
+    if (field === 'input') {
+      result.input_ops = ops
+      result.input_changed = !!ops.length
+      result.input_truncated = truncated
+    } else {
+      result.output_ops = ops
+      result.output_changed = !!ops.length
+      result.output_truncated = truncated
+    }
+  }
+  result.ignored = [...hidden].sort()
+  return result
+}
+
+function cmp(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+function graph(nodes: Item[]) {
+  const children = new Map<string, Set<string>>(),
+    edges: EdgeData[] = []
+  function add(source: string, target: string) {
+    if (!children.has(source)) children.set(source, new Set())
+    children.get(source)!.add(target)
+  }
+  for (const n of nodes) {
+    const a = new Set(n.topology.parents_before),
+      b = new Set(n.topology.parents_after)
+    for (const p of new Set([...a, ...b])) {
+      if (b.has(p)) add(p, n.node_id)
+      edges.push({
+        source: p,
+        target: n.node_id,
+        status: !a.has(p) ? 'added' : !b.has(p) ? 'removed' : 'unchanged',
+        layout: true,
+      })
+    }
+  }
+  edges.sort((a, b) => cmp(a.source, b.source) || cmp(a.target, b.target))
+  for (const e of edges) {
+    if (e.status !== 'removed') continue
+    const queue = new Set([e.target])
+    for (const id of queue) {
+      if (id === e.source) {
+        e.layout = false
+        break
+      }
+      for (const child of children.get(id) || []) queue.add(child)
+    }
+    if (e.layout) add(e.source, e.target)
+  }
+  return edges
+}
+
+function compare(base: Run, target: Run, config: Config) {
+  const index = (r: Run) => new Map(r.nodes.map((n) => [n.node_id, n]))
+  const left = index(base),
+    right = index(target)
+  const keys = [...new Set([...left.keys(), ...right.keys()])].sort()
+  const nodes = keys.map((node_id): Item => {
+    const a = left.get(node_id) || null,
+      b = right.get(node_id) || null
+    const parents_before = pred(a),
+      parents_after = pred(b)
+    const latency = timing(a?.latency_ms, b?.latency_ms, config)
+    const io_diff = io(a, b, config),
+      reasons: string[] = []
+    if (!a) reasons.push('node_added')
+    if (!b) reasons.push('node_removed')
+    if (b?.status === 'error') reasons.push('execution_error')
+    if (a && b) {
+      if (a.status === 'error' && b.status === 'ok') reasons.push('recovered')
+      if (a.name !== b.name) reasons.push('renamed')
+      if (a.profile && b.profile) {
+        if (a.profile.code_hash !== b.profile.code_hash) reasons.push('code_changed')
+        if (a.profile.calls !== b.profile.calls) reasons.push('calls_changed')
+      }
+      if (JSON.stringify(parents_before) !== JSON.stringify(parents_after))
+        reasons.push('parents_changed')
+      if (io_diff.input_changed) reasons.push('input_changed')
+      if (io_diff.output_changed) reasons.push('output_changed')
+      if (latency.regressed) reasons.push('latency_regressed')
+    }
+    const status = !b
+      ? 'removed'
+      : b.status === 'error'
+        ? 'error'
+        : !a
+          ? 'added'
+          : reasons.length
+            ? 'changed'
+            : 'unchanged'
+    const exact_match =
+      !reasons.length &&
+      !io_diff.ignored.length &&
+      !a?.capture_warnings?.length &&
+      !b?.capture_warnings?.length &&
+      latency.trend === 'equal'
+    return {
+      node_id,
+      name: (b || a)!.name,
+      status,
+      reasons,
+      base: a,
+      target: b,
+      latency,
+      exact_match,
+      io_diff,
+      topology: { parents_before, parents_after },
+    }
+  })
+  const edges = graph(nodes),
+    a = base.meta,
+    b = target.meta
+  const symbols = (run: Run) =>
+    new Map(run.nodes.flatMap((n) => (n.source_index || []).map((s) => [s.id, s] as const)))
+  const old = symbols(base),
+    fresh = symbols(target)
+  const code_changes: CodeEdit[] = []
+  function hit(row: RecordNode | undefined, lines: number[]) {
+    if (!row) return []
+    const events = row.profile?.line_metrics
+    if (!events?.length) return null
+    const seen = new Set(events.map((x) => x[0]))
+    return lines.filter((line) => seen.has(line))
+  }
+  if (old.size && fresh.size)
+    for (const key of [...new Set([...old.keys(), ...fresh.keys()])].sort()) {
+      const prev = old.get(key),
+        now = fresh.get(key),
+        rec = (now || prev)!
+      if (prev?.hash === now?.hash) continue
+      const l = prev?.lines || [],
+        r = now?.lines || []
+      const blocks = diffArrays(
+        l.map((x) => x[1]),
+        r.map((x) => x[1]),
+        { maxEditLength: 2000 },
+      )
+      let i = 0,
+        j = 0
+      const before: typeof l = [],
+        after: typeof r = []
+      if (blocks)
+        for (const h of blocks) {
+          if (h.removed) before.push(...l.slice(i, i + h.count))
+          if (h.added) after.push(...r.slice(j, j + h.count))
+          if (!h.added) i += h.count
+          if (!h.removed) j += h.count
+        }
+      else {
+        for (const line of l) before.push(line)
+        for (const line of r) after.push(line)
+      }
+      code_changes.push({
+        node_id: key,
+        name: rec.name,
+        file: rec.file,
+        kind: !prev ? 'added' : !now ? 'removed' : 'edited',
+        hit_before: hit(
+          left.get(key),
+          before.map((x) => x[0]),
+        ),
+        hit_after: hit(
+          right.get(key),
+          after.map((x) => x[0]),
+        ),
+        executed_before: left.has(key),
+        executed_after: right.has(key),
+        before_lines: before.map((x) => x[0]),
+        after_lines: after.map((x) => x[0]),
+        before_text: before.flatMap((x) => (x[2] == null ? [] : [x[2]])),
+        after_text: after.flatMap((x) => (x[2] == null ? [] : [x[2]])),
+      })
+    }
+  const summary = {
+    code_changes: code_changes.length,
+    total_base_ms: a.duration_ms,
+    total_target_ms: b.duration_ms,
+    ...timing(a.duration_ms, b.duration_ms, config),
+    unchanged: 0,
+    changed: 0,
+    error: 0,
+    added: 0,
+    removed: 0,
+    input_drifts: nodes.filter((n) => n.io_diff.input_changed).length,
+    output_drifts: nodes.filter((n) => n.io_diff.output_changed).length,
+    latency_regressions: nodes.filter((n) => n.latency.regressed).length,
+    edges_added: edges.filter((e) => e.status === 'added').length,
+    edges_removed: edges.filter((e) => e.status === 'removed').length,
+  }
+  const diagnostics: Report['diagnostics'] = {
+    errors: [],
+    same_input_drift: [],
+    upstream_drift: [],
+    slowest_regression: null,
+  }
+  const drifts = new Set(nodes.filter((n) => n.io_diff.output_changed).map((n) => n.node_id))
+  const start = (n: Item) => (n.target || n.base)!.start_us
+  let worst = 0
+  for (const n of [...nodes].sort((a, b) => start(a) - start(b) || cmp(a.node_id, b.node_id))) {
+    summary[n.status]++
+    if (n.status === 'error') diagnostics.errors.push(n.node_id)
+    if (n.latency.regressed && n.latency.delta_ms! > worst) {
+      diagnostics.slowest_regression = n.node_id
+      worst = n.latency.delta_ms!
+    }
+    if (!n.io_diff.output_changed) continue
+    if (n.io_diff.input_changed) {
+      const parents = n.topology.parents_after.filter((p) => drifts.has(p))
+      if (parents.length) diagnostics.upstream_drift.push({ node_id: n.node_id, parents })
+    } else if (
+      !n.io_diff.ignored.some((p) => p === '/input' || p.startsWith('/input/')) &&
+      [n.base, n.target].every(
+        (r) =>
+          r &&
+          !r.capture_warnings?.length &&
+          r.input !== null &&
+          !JSON.stringify(r.input).includes('[REDACTED]'),
+      )
+    ) {
+      diagnostics.same_input_drift.push(n.node_id)
+    }
+  }
+  const warnings: string[] = []
+  if (a.case_id !== b.case_id) warnings.push('CASE_MISMATCH')
+  if (edges.some((e) => !e.layout)) warnings.push('HISTORICAL_CYCLE')
+  if (nodes.some((n) => n.io_diff.input_truncated || n.io_diff.output_truncated))
+    warnings.push('OPS_TRUNCATED')
+  if ([...base.nodes, ...target.nodes].some((n) => n.capture_warnings?.length))
+    warnings.push('LIMITED_CAPTURE')
+  if (b.status === 'error') warnings.push('TARGET_RUN_FAILED')
+  return {
+    schema_version: 1,
+    code_changes,
+    base_run: a,
+    target_run: b,
+    summary,
+    config,
+    nodes,
+    edges,
+    warnings,
+    diagnostics,
+  }
+}
+
+function metrics(a: Stats, b: Stats, config: Config) {
+  const p = (key: 'p50' | 'p95'): Timing => timing(a[key] ?? undefined, b[key] ?? undefined, config)
+  const p50 = p('p50'),
+    p95 = p('p95')
+  const signal = !a.n
+    ? 'added'
+    : !b.n
+      ? 'removed'
+      : Math.min(a.n, b.n) < 5
+        ? 'insufficient'
+        : p50.regressed && p95.regressed
+          ? 'regression'
+          : p50.regressed || p95.regressed
+            ? 'watch'
+            : 'stable'
+  return { base: a, target: b, p50, p95, signal }
+}
+
+function trends(q: URLSearchParams, cfg: Config) {
+  const pick = (k: string) =>
+    runs
+      .filter((r) => r.meta.version === q.get(k) && r.meta.case_id === q.get('case'))
+      .slice(0, Number(q.get('limit')))
+  const a = pick('base'),
+    b = pick('target')
+  if (!a.length || !b.length) fail('NO_SAMPLES')
+  const index = new Map([...a, ...b].flatMap((r) => r.nodes.map((n) => [n.node_id, n.name] as const)))
+  const stats = (items: Run[], key?: string): Stats => {
+    const data = items.flatMap((r) =>
+      key
+        ? r.nodes
+            .filter((n) => n.node_id === key)
+            .map((n) => ({ ms: n.latency_ms, bad: n.status === 'error' }))
+        : [{ ms: r.meta.duration_ms, bad: r.meta.status === 'error' }],
+    )
+    data.sort((x, y) => x.ms - y.ms)
+    const at = (p: number) => data[Math.ceil(p * data.length) - 1]?.ms ?? null
+    return { n: data.length, p50: at(0.5), p95: at(0.95), errors: data.filter((x) => x.bad).length }
+  }
+  return {
+    case_id: q.get('case'),
+    base_version: q.get('base'),
+    target_version: q.get('target'),
+    min_samples: 5,
+    threshold_pct: cfg.threshold_pct,
+    min_delta_ms: cfg.min_delta_ms,
+    overall: metrics(stats(a), stats(b), cfg),
+    nodes: [...index.keys()].sort().map((node_id) => ({
+      node_id,
+      name: index.get(node_id),
+      ...metrics(stats(a, node_id), stats(b, node_id), cfg),
+    })),
+  }
+}
+
+export function localRequest(url: string, body?: Preview) {
+  const [path, query] = url.split('?'),
+    q = new URLSearchParams(query)
+  const config: Config = {
+    threshold_pct: Number(q.get('threshold_pct') ?? 20),
+    min_delta_ms: Number(q.get('min_delta_ms') ?? 0),
+    ignore: [...new Set(q.getAll('ignore'))].sort(),
+  }
+  const select = (k: string) => runs.find((r) => r.meta.run_id === q.get(k)) || fail('RUN_NOT_FOUND')
+  if (path === '/api/runs')
+    return { runs: runs.map((r) => r.meta), base: 'demo-v1', target: 'demo-v2', issues: [], demo: true }
+  if (path === '/api/trends') return trends(q, config)
+  if (path === '/api/diff') return compare(select('base'), select('target'), config)
+  if (path === '/api/preview' && body) return compare(read(body.base), read(body.target), config)
+  return fail('UNKNOWN_OPERATION')
+}

@@ -68,6 +68,7 @@ def diff_io(base: dict | None, target: dict | None, ignore: list[str]) -> dict:
         "METADATA_ONLY" in row.get("capture_warnings", []) for row in (base, target)
     )
     result = {"comparable": comparable}
+    multi = comparable and any(n.get("profile", {}).get("io_count", 0) > 1 for n in (base, target))
     for field in ("input", "output"):
         ops = []
         paired = comparable
@@ -75,7 +76,13 @@ def diff_io(base: dict | None, target: dict | None, ignore: list[str]) -> dict:
             paired = base["status"] == target["status"] == "ok"
         result[field + "_truncated"] = False
         if paired:
-            for op in _edits(base[field], target[field]):
+            left, right = base[field], target[field]
+            if multi:
+                if base.get("profile", {}).get("io_count") == 1:
+                    left = [left]
+                if target.get("profile", {}).get("io_count") == 1:
+                    right = [right]
+            for op in _edits(left, right):
                 path = "/" + field + op["path"]
                 parts = path.split("/")
                 if any(

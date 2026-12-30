@@ -3,48 +3,369 @@
   "$id": "urn:tracediff:schema:1",
   "title": "TraceDiff v1 — one JSONL record",
   "type": "object",
-  "required": ["type","schema_version","run_id","version","case_id","status"],
+  "required": [
+    "type",
+    "schema_version",
+    "run_id",
+    "version",
+    "case_id",
+    "status"
+  ],
   "properties": {
-    "schema_version": {"const":1},
-    "type": {"enum":["node","run_end"]},
-    "run_id": {"$ref":"#/$defs/id"},
-    "version": {"$ref":"#/$defs/id"},
-    "case_id": {"$ref":"#/$defs/id"},
-    "status": {"enum":["ok","error"]}
+    "schema_version": {
+      "const": 1
+    },
+    "type": {
+      "enum": [
+        "node",
+        "run_end"
+      ]
+    },
+    "run_id": {
+      "$ref": "#/$defs/id"
+    },
+    "version": {
+      "$ref": "#/$defs/id"
+    },
+    "case_id": {
+      "$ref": "#/$defs/id"
+    },
+    "status": {
+      "enum": [
+        "ok",
+        "error"
+      ]
+    }
   },
-  "oneOf": [{"$ref":"#/$defs/node"},{"$ref":"#/$defs/footer"}],
+  "oneOf": [
+    {
+      "$ref": "#/$defs/node"
+    },
+    {
+      "$ref": "#/$defs/footer"
+    }
+  ],
   "$defs": {
-    "id":{"type":"string","minLength":1,"maxLength":512,"pattern":"\\S"},
-    "ms":{"type":"number","minimum":0,"maximum":1000000000000000,"multipleOf":0.001},
-    "error":{
-      "type":"object","required":["type","message","stack"],
-      "properties":{"type":{"type":"string"},"message":{"type":"string"},"stack":{"type":"string"}}
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "\\S"
     },
-    "node":{
-      "required":["node_id","name","parent_id","input","output","start_us","latency_ms","error"],
-      "properties":{
-        "type":{"const":"node"},
-        "node_id":{"$ref":"#/$defs/id"},
-        "name":{"$ref":"#/$defs/id"},
-        "parent_id":{"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
-        "depends_on":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/id"}},
-        "input":true,"output":true,
-        "start_us":{"type":"integer","minimum":0,"maximum":1000000000000000000},
-        "latency_ms":{"$ref":"#/$defs/ms"},
-        "tags":{"type":"object"},
-        "capture_warnings":{"type":"array","items":{"$ref":"#/$defs/id"}}
+    "ms": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000000000000,
+      "multipleOf": 0.001
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "type",
+        "message",
+        "stack"
+      ],
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "stack": {
+          "type": "string"
+        }
+      }
+    },
+    "node": {
+      "required": [
+        "node_id",
+        "name",
+        "parent_id",
+        "input",
+        "output",
+        "start_us",
+        "latency_ms",
+        "error"
+      ],
+      "properties": {
+        "type": {
+          "const": "node"
+        },
+        "node_id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "input": true,
+        "output": true,
+        "start_us": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000000000000
+        },
+        "latency_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "tags": {
+          "type": "object"
+        },
+        "capture_warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "source_index": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/symbol"
+          }
+        }
       },
-      "if":{"properties":{"status":{"const":"error"}}},
-      "then":{"properties":{"error":{"$ref":"#/$defs/error"},"output":{"type":"null"}}},
-      "else":{"properties":{"error":{"type":"null"}}}
+      "if": {
+        "properties": {
+          "status": {
+            "const": "error"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error": {
+            "$ref": "#/$defs/error"
+          },
+          "output": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "error": {
+            "type": "null"
+          }
+        }
+      }
     },
-    "footer":{
-      "required":["started_at","duration_ms","node_count"],
-      "properties":{
-        "type":{"const":"run_end"},
-        "started_at":{"type":"string","format":"date-time"},
-        "duration_ms":{"$ref":"#/$defs/ms"},
-        "node_count":{"type":"integer","minimum":0,"maximum":5000}
+    "footer": {
+      "required": [
+        "started_at",
+        "duration_ms",
+        "node_count"
+      ],
+      "properties": {
+        "type": {
+          "const": "run_end"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "node_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000
+        }
+      }
+    },
+    "profile": {
+      "description": "Optional automatic Python profile. Times in ms except integer microseconds in line_metrics, intervals and call_us.",
+      "type": "object",
+      "required": [
+        "file",
+        "code_hash",
+        "line",
+        "end_line",
+        "calls",
+        "self_ms",
+        "mean_ms",
+        "max_ms",
+        "io_count",
+        "callers",
+        "intervals",
+        "line_metrics"
+      ],
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/id"
+        },
+        "code_hash": {
+          "$ref": "#/$defs/id"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "calls": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "self_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "mean_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "max_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "max_call": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based invocation with greatest observed duration."
+        },
+        "io_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of I/O samples retained, at most calls. Current runner caps this at eight."
+        },
+        "callers": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "call_us": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "description": "Durations, by order of entry. Recursive calls overlap."
+        },
+        "intervals": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "array",
+            "description": "[active start_us, duration_us]",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 0
+              }
+            ]
+          }
+        },
+        "line_metrics": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "description": "[1-based line, hits, accumulated self_us]",
+            "minItems": 3,
+            "maxItems": 3,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "integer",
+                "minimum": 0
+              }
+            ]
+          }
+        }
+      }
+    },
+    "symbol": {
+      "type": "object",
+      "description": "One source symbol, including functions not called. Source text is optional.",
+      "required": [
+        "id",
+        "name",
+        "file",
+        "line",
+        "end_line",
+        "hash",
+        "lines"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "file": {
+          "$ref": "#/$defs/id"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "hash": {
+          "$ref": "#/$defs/id"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "description": "[line, token fingerprint, optional source text]",
+            "minItems": 2,
+            "maxItems": 3,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "$ref": "#/$defs/id"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        }
       }
     }
   }

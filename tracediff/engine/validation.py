@@ -94,6 +94,74 @@ def validate_meta(meta: dict) -> None:
     _json(meta)
 
 
+def _profile(n):
+    if "profile" in n:
+        p = n["profile"]
+        if not isinstance(p, dict) or not _label(p.get("file")) or not _label(p.get("code_hash")):
+            raise TraceError("INVALID_PROFILE")
+        for key in ("calls", "line", "end_line"):
+            if type(p.get(key)) is not int or p[key] < 1:
+                raise TraceError("INVALID_PROFILE")
+        if (
+            p["end_line"] < p["line"]
+            or type(p.get("io_count")) is not int
+            or not 0 <= p["io_count"] <= p["calls"]
+            or not isinstance(p.get("callers"), dict)
+            or any(not _label(k) or type(v) is not int or v < 1 for k, v in p["callers"].items())
+        ):
+            raise TraceError("INVALID_PROFILE")
+        for key in ("self_ms", "mean_ms", "max_ms"):
+            check_ms(p.get(key))
+        if "call_us" in p and (
+            not isinstance(p["call_us"], list)
+            or len(p["call_us"]) > min(p["calls"], 128)
+            or any(type(x) is not int or x < 0 for x in p["call_us"])
+        ):
+            raise TraceError("INVALID_PROFILE")
+        if "max_call" in p and (
+            type(p["max_call"]) is not int or not 1 <= p["max_call"] <= p["calls"]
+        ):
+            raise TraceError("INVALID_PROFILE")
+        for key, size in (("line_metrics", 3), ("intervals", 2)):
+            if not isinstance(p.get(key), list) or any(
+                not isinstance(row, list)
+                or len(row) != size
+                or any(type(x) is not int or x < 0 for x in row)
+                for row in p[key]
+            ):
+                raise TraceError("INVALID_PROFILE")
+        if (
+            len(p["intervals"]) > 128
+            or any(not no or not hits for no, hits, _ in p["line_metrics"])
+            or len({row[0] for row in p["line_metrics"]}) != len(p["line_metrics"])
+        ):
+            raise TraceError("INVALID_PROFILE")
+    if "source_index" in n:
+        if not isinstance(n["source_index"], list):
+            raise TraceError("INVALID_SOURCE")
+        for s in n["source_index"]:
+            if not isinstance(s, dict) or not all(
+                _label(s.get(k)) for k in ("id", "file", "name", "hash")
+            ):
+                raise TraceError("INVALID_SOURCE")
+            if (
+                not isinstance(s.get("lines"), list)
+                or any(type(s.get(key)) is not int or s[key] < 1 for key in ("line", "end_line"))
+                or s["end_line"] < s["line"]
+            ):
+                raise TraceError("INVALID_SOURCE")
+            for line in s["lines"]:
+                if (
+                    not isinstance(line, list)
+                    or len(line) not in (2, 3)
+                    or type(line[0]) is not int
+                    or not s["line"] <= line[0] <= s["end_line"]
+                    or not _label(line[1])
+                    or (len(line) == 3 and not isinstance(line[2], str))
+                ):
+                    raise TraceError("INVALID_SOURCE")
+
+
 def validate_node(n: dict) -> None:
     _common(n, "node")
     if not all(_label(n.get(k)) for k in ("node_id", "name")):
@@ -128,6 +196,7 @@ def validate_node(n: dict) -> None:
             raise TraceError("INVALID_ERROR")
     elif error is not None:
         raise TraceError("INVALID_ERROR")
+    _profile(n)
     _json(n)
 
 
@@ -140,8 +209,13 @@ def validate_run(run: dict) -> dict[str, dict]:
     if meta["node_count"] != len(run["nodes"]):
         raise TraceError("NODE_COUNT_MISMATCH")
     index = {}
+    symbols = set()
     for n in run["nodes"]:
         validate_node(n)
+        for symbol in n.get("source_index", []):
+            if symbol["id"] in symbols:
+                raise TraceError("INVALID_SOURCE")
+            symbols.add(symbol["id"])
         for k in ("run_id", "case_id", "version"):
             if n[k] != meta[k]:
                 raise TraceError("MIXED_" + k.upper())
