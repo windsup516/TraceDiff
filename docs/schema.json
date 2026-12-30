@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tracediff:schema:1",
+  "title": "TraceDiff v1 — one JSONL record",
+  "type": "object",
+  "required": ["type","schema_version","run_id","version","case_id","status"],
+  "properties": {
+    "schema_version": {"const":1},
+    "type": {"enum":["node","run_end"]},
+    "run_id": {"$ref":"#/$defs/id"},
+    "version": {"$ref":"#/$defs/id"},
+    "case_id": {"$ref":"#/$defs/id"},
+    "status": {"enum":["ok","error"]}
+  },
+  "oneOf": [{"$ref":"#/$defs/node"},{"$ref":"#/$defs/footer"}],
+  "$defs": {
+    "id":{"type":"string","minLength":1,"maxLength":512,"pattern":"\\S"},
+    "ms":{"type":"number","minimum":0,"maximum":1000000000000000,"multipleOf":0.001},
+    "error":{
+      "type":"object","required":["type","message","stack"],
+      "properties":{"type":{"type":"string"},"message":{"type":"string"},"stack":{"type":"string"}}
+    },
+    "node":{
+      "required":["node_id","name","parent_id","input","output","start_us","latency_ms","error"],
+      "properties":{
+        "type":{"const":"node"},
+        "node_id":{"$ref":"#/$defs/id"},
+        "name":{"$ref":"#/$defs/id"},
+        "parent_id":{"anyOf":[{"$ref":"#/$defs/id"},{"type":"null"}]},
+        "depends_on":{"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/id"}},
+        "input":true,"output":true,
+        "start_us":{"type":"integer","minimum":0,"maximum":1000000000000000000},
+        "latency_ms":{"$ref":"#/$defs/ms"},
+        "tags":{"type":"object"},
+        "capture_warnings":{"type":"array","items":{"$ref":"#/$defs/id"}}
+      },
+      "if":{"properties":{"status":{"const":"error"}}},
+      "then":{"properties":{"error":{"$ref":"#/$defs/error"},"output":{"type":"null"}}},
+      "else":{"properties":{"error":{"type":"null"}}}
+    },
+    "footer":{
+      "required":["started_at","duration_ms","node_count"],
+      "properties":{
+        "type":{"const":"run_end"},
+        "started_at":{"type":"string","format":"date-time"},
+        "duration_ms":{"$ref":"#/$defs/ms"},
+        "node_count":{"type":"integer","minimum":0,"maximum":5000}
+      }
+    }
+  }
+}

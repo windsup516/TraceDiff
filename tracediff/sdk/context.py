@@ -37,6 +37,7 @@ class Recording:
         self.enabled = enabled
         self.published = False
         self.pending = 0
+        self.failed = False
 
     def fail(self, exc, business_error=False):
         self.enabled = False
@@ -92,7 +93,7 @@ def trace_run(
                 with rec.writer.lock:
                     if rec.pending:
                         raise TraceError("UNFINISHED_NODES")
-                    rec.writer.finish("error" if failed else "ok")
+                    rec.writer.finish("error" if failed or rec.failed else "ok")
                     rec.published = True
                     rec.enabled = False
             except Exception as exc:
@@ -105,8 +106,15 @@ class Span:
     def __init__(self, snapshot=None):
         self.snapshot = snapshot
         self._returned_ns = None
+        self._marked_error = None
         self.input = None
         self.output = None
+
+    def mark_error(self, exc: BaseException):
+        """Record a returned failure without raising or changing control flow."""
+        if not isinstance(exc, BaseException):
+            raise TypeError("mark_error expects an exception instance")
+        self._marked_error = exc
 
     def set_input(self, value):
         if self.snapshot:
@@ -176,7 +184,8 @@ def node_context(spec, inputs=None):
         stop = span._returned_ns or perf_counter_ns()
         _parent.reset(token)
         try:
-            details = _error(error, snap)
+            failure = error if error is not None else span._marked_error
+            details = _error(failure, snap)
             record = {
                 **rec.writer.identity,
                 "type": "node",
@@ -186,10 +195,10 @@ def node_context(spec, inputs=None):
                 "depends_on": list(spec.depends_on),
                 "start_us": (start - rec.writer.start_ns) // 1000,
                 "latency_ms": (stop - start) // 1000 / 1000,
-                "status": "error" if error is not None else "ok",
+                "status": "error" if failure is not None else "ok",
                 "error": details,
                 "input": snap.scrub(span.input),
-                "output": None if error is not None else snap.scrub(span.output),
+                "output": None if failure is not None else snap.scrub(span.output),
                 "tags": snap.scrub(tags) if isinstance(tags, dict) else {},
             }
             if snap.warnings:

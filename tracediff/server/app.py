@@ -7,6 +7,7 @@ import mimetypes
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -15,7 +16,7 @@ from ..storage.reader import loads_run, parse_record
 from ..storage.repository import Catalog
 from ..storage.writer import trace_dir
 
-STATIC = Path(__file__).resolve().parents[1] / "static"
+STATIC = files("tracediff").joinpath("static")
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 _BAD_INPUT = {
     "INVALID_THRESHOLD",
@@ -82,15 +83,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _static(self, path):
         rel = "index.html" if path == "/" else path.lstrip("/")
-        file = (STATIC / rel).resolve()
-        if not file.is_relative_to(STATIC) or not file.is_file():
+        file = self.server.assets.get(rel)
+        if file is None:
             return self._reject(404, "NOT_FOUND", "Resource not found")
         mime = {
             ".js": "text/javascript",
             ".css": "text/css",
             ".html": "text/html; charset=utf-8",
             ".woff2": "font/woff2",
-        }.get(file.suffix) or mimetypes.guess_type(file.name)[0]
+        }.get(Path(rel).suffix) or mimetypes.guess_type(file.name)[0]
         self._send(200, file.read_bytes(), mime or "application/octet-stream")
 
     def _preview(self, q):
@@ -184,7 +185,15 @@ def build_server(*, port=8765, directory=None, demo=False):
     if not 0 <= port <= 65535:
         raise TraceError("INVALID_PORT")
     store = Catalog.demo() if demo else None
+    assets = {}
+    # A fixed allow-list works for both unpacked installs and portable zipapps.
+    for prefix, root in (("", STATIC), ("assets/", STATIC.joinpath("assets"))):
+        if root.is_dir():
+            for resource in root.iterdir():
+                if resource.is_file() and not getattr(resource, "is_symlink", lambda: False)():
+                    assets[prefix + resource.name] = resource
     srv = LocalServer(("127.0.0.1", port), Handler)
+    srv.assets = assets
     srv.demo_store = store
     srv.directory = trace_dir(directory)
     return srv

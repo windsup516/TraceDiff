@@ -17,9 +17,10 @@ export const stateLabel=(s:Status,t:T)=>({
 export const badgeIcon:Record<Status,LucideIcon>={
   unchanged:CircleCheck, changed:TriangleAlert, added:CirclePlus, removed:CircleMinus, error:AlertCircle,
 }
-export const nodeIcon=(id:string):LucideIcon=>({
+const icons:Record<string,LucideIcon>={
   request:Inbox, gateway:ShieldCheck, router:GitBranch, model:Cpu, format:Braces, fallback:Undo2,
-} as Record<string,LucideIcon>)[id] || Boxes
+}
+export const nodeIcon=(id:string):LucideIcon=>Object.hasOwn(icons,id)?icons[id]:Boxes
 export const displayName=(n:Item,t:T)=>{
   const en=(n.target??n.base)?.tags?.name_en
   return t(n.name,typeof en==='string'?en:n.name)
@@ -37,7 +38,7 @@ export function reason(s:string,t:T){
     LIMITED_CAPTURE:t('部分数据未完整采集，请在详情核对采集范围。','Capture was limited. Inspect node details.'),
     TARGET_RUN_FAILED:t('目标运行失败。','Target run failed.'),
   }
-  return labels[s]||s
+  return Object.hasOwn(labels,s)?labels[s]:s
 }
 
 export const num=(v:number|undefined|null)=>v==null?'—':Number(v.toFixed(3)).toString()

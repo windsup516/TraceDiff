@@ -5,8 +5,8 @@ import {
   type NodeProps,type EdgeProps,type Edge,type Node,
 } from '@xyflow/react'
 import dagre from '@dagrejs/dagre'
-import {ArrowRight,Focus,Maximize2,Minimize2,Minus,Network,Plus,Scan} from 'lucide-react'
-import {Badge,displayName,IconButton,nodeIcon,num,pct,reason,useT} from './core'
+import {ArrowRight,Focus,ScanSearch,ChevronRight,Timer,FileDiff,TriangleAlert,Maximize2,Minimize2,Minus,Network,Plus,Scan} from 'lucide-react'
+import {Badge,displayName,IconButton,nodeIcon,num,pct,reason,signed,useT} from './core'
 import type {Item,Report,Status,View} from './types'
 
 type Data={item:Item;vertical:boolean;view:View;muted:boolean}
@@ -35,7 +35,7 @@ function NodeCard({data:{item:n,view,vertical,muted}}:NodeProps<TraceNode>){
         <span className="node-time">+{num(n[view]!.start_us/1000)} ms</span>}
     </div>
     <div className="node-title truncate">{title}</div>
-    <div className="node-bottom">
+    <div className={'node-bottom '+(num(n.base?.latency_ms).length+num(n.target?.latency_ms).length>8?'long-time':'')}>
       {view==='merged'?<>
           <div className="node-latency">
             <span>{num(n.base?.latency_ms)}</span><ArrowRight size={13}/><strong>{num(n.target?.latency_ms)}</strong><small>ms</small>
@@ -54,7 +54,7 @@ function TraceLink(p:EdgeProps<TraceEdge>){
   const {sourceX:x,sourceY:y,targetX:x2,targetY:y2,data}=p
   let path=getBezierPath(p)[0]
   if(data?.detour&&!data.vertical && Math.abs(y2-y)<5 && x2-x>140){
-    const bottom=y+height/2+34
+    const bottom=y+height/2+18
     path=`M${x},${y} h12 q14,0 14,14 V${bottom-14} q0,14 14,14 H${x2-40} q14,0 14,-14 V${y2+14} q0,-14 14,-14 H${x2}`
   }else if(data?.detour&&data.vertical && Math.abs(x2-x)<5 && y2-y>150){
     const right=x+width/2+24
@@ -115,7 +115,7 @@ function Canvas({diff,choose,focus,light}:Props){
   const api=useReactFlow<TraceNode,TraceEdge>()
   const zoom=useStore(s=>s.transform[2])
   const ready=useNodesInitialized()
-  const fit=(duration=230)=>api.fitView({padding:vertical?0.14:0.075,maxZoom:1.15,duration})
+  const fit=(duration=230)=>api.fitView({padding:vertical?{x:'28px',top:'20px',bottom:'42px'}:{x:0.04,top:'22px',bottom:'58px'},maxZoom:1.15,duration})
   useEffect(()=>{setNodes(graph.nodes)},[graph,setNodes])
   useEffect(()=>{
     if(!ready)return
@@ -156,7 +156,13 @@ function Canvas({diff,choose,focus,light}:Props){
         <IconButton extra="full-btn" label={full?t('退出全屏','Exit full screen'):t('全屏','Full screen')} onClick={()=>setFull(!full)}>{full?<Minimize2 size={16}/>:<Maximize2 size={16}/>}</IconButton>
       </div>
     </header>
-    <div className="graph-wrap">
+    <div className="graph-wrap" onKeyDown={event=>{
+      if(event.key==='Enter'){
+        const id=(event.target as HTMLElement).closest('.react-flow__node')?.getAttribute('data-id')
+        const node=nodes.find(n=>n.id===id)
+        if(node)choose(node.data.item)
+      }
+    }}>
       {!nodes.length?<div className="empty"><Focus size={25}/>{large?t('超过 200 个节点，使用下方明细与瀑布图查看。','Over 200 nodes. Inspect the table and waterfall below.'):t('此视图没有节点','No nodes match this view')}</div>:
         <ReactFlow<TraceNode,TraceEdge> nodes={nodes} edges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
           onNodeClick={openNode} onNodesChange={onNodesChange} nodesConnectable={false} edgesFocusable={false}
@@ -181,5 +187,22 @@ function Canvas({diff,choose,focus,light}:Props){
         <IconButton label={t('适应画布','Fit view')} onClick={()=>void fit()}><Scan size={16}/></IconButton>
       </div>
     </div>
+    {view==='merged'&&!full&&<Leads diff={diff} choose={choose}/>}
   </section>
+}
+
+function Leads({diff,choose}:{diff:Report;choose:(n:Item)=>void}){
+  const t=useT()
+  const d=diff.diagnostics
+  const get=(id:string|null)=>diff.nodes.find(n=>n.node_id===id)
+  const slow=get(d.slowest_regression)
+  const err=get(d.errors[0])
+  const drift=get(d.same_input_drift[0])
+  if(!slow&&!err&&!drift)return null
+  return <div className="leads">
+    <span><ScanSearch size={16}/>{t('优先排查','Inspect first')}</span>
+    {err&&<button data-inspect={err.node_id} onClick={()=>choose(err)}><TriangleAlert size={15} className="error-text"/>{displayName(err,t)}<strong className="error-text">{err.target?.error?.type}</strong><ChevronRight size={13}/></button>}
+    {slow&&slow!==err&&<button data-inspect={slow.node_id} onClick={()=>choose(slow)}><Timer size={15}/>{displayName(slow,t)}<strong className="warning-text">{signed(slow.latency.delta_ms)} ms</strong><ChevronRight size={13}/></button>}
+    {drift&&<button data-inspect={drift.node_id} onClick={()=>choose(drift)}><FileDiff size={15}/>{displayName(drift,t)}<strong>{t('输入一致，输出变化','Same recorded input, different output')}</strong><ChevronRight size={13}/></button>}
+  </div>
 }

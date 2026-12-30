@@ -113,4 +113,21 @@ class Catalog:
         matching = [
             m["run_id"] for m in self.rows if m["version"] == version and m["case_id"] == case_id
         ]
-        return [self.get(rid) for rid in matching[:limit]]
+        # Never retain hundreds of raw request/response bodies to compute percentiles.
+        runs = []
+        for rid in matching[:limit]:
+            run = self.get(rid)
+            compact = [
+                {
+                    **n,
+                    "input": None,
+                    "output": None,
+                    "tags": {},
+                    "error": None
+                    if not n["error"]
+                    else {"type": "error", "message": "", "stack": ""},
+                }
+                for n in run["nodes"]
+            ]
+            runs.append({"meta": run["meta"], "nodes": compact})
+        return runs

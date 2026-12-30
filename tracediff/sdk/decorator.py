@@ -8,6 +8,10 @@ from functools import wraps
 
 from .context import AUTO, node_context
 
+# One task-local stack for every dynamically created scope. Contexts hold strong
+# references to ContextVars, so allocating a fresh one per node would leak in long tasks.
+_scopes = ContextVar("tracediff_scopes", default=())
+
 
 class trace_node:
     def __init__(
@@ -26,17 +30,16 @@ class trace_node:
         self.parent_id = parent_id
         self.depends_on = (depends_on,) if isinstance(depends_on, str) else tuple(depends_on)
         self.tags = tags or {}
-        self._stack = ContextVar("tracediff_scopes", default=())
 
     def __enter__(self):
         cm = node_context(self)
         result = cm.__enter__()
-        self._stack.set((*self._stack.get(), cm))
+        _scopes.set((*_scopes.get(), cm))
         return result
 
     def __exit__(self, *exc):
-        stack = self._stack.get()
-        self._stack.set(stack[:-1])
+        stack = _scopes.get()
+        _scopes.set(stack[:-1])
         return stack[-1].__exit__(*exc)
 
     def __call__(self, fn):

@@ -29,7 +29,7 @@ export interface Timing {
 export interface Item {
   node_id:string;name:string;status:Status;reasons:string[];exact_match:boolean
   base:RawNode|null;target:RawNode|null;latency:Timing
-  io_diff:{input_changed:boolean;output_changed:boolean;input_ops:Op[];output_ops:Op[];
+  io_diff:{comparable:boolean;input_changed:boolean;output_changed:boolean;input_ops:Op[];output_ops:Op[];
            ignored:string[];input_truncated:boolean;output_truncated:boolean}
   topology:{parents_before:string[];parents_after:string[]}
 }
@@ -40,6 +40,7 @@ export interface Summary extends Timing,Record<Status,number> {
   latency_regressions:number;edges_added:number;edges_removed:number
 }
 export interface Report {
+  diagnostics:{errors:string[];same_input_drift:string[];upstream_drift:{node_id:string;parents:string[]}[];slowest_regression:string|null}
   summary:Summary;config:Config;base_run:Meta;target_run:Meta;warnings:string[];nodes:Item[];edges:EdgeData[]
 }
 export interface Stats { n:number;p50:number|null;p95:number|null;errors:number }

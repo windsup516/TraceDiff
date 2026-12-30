@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import html
+import re
 
 from .engine import TraceError
 from .engine.validation import check_ms
@@ -44,12 +44,7 @@ def gate(result, fail_on="", max_total_ms=None):
 
 
 def _safe(label):
-    return (
-        html.escape(str(label))
-        .replace("|", "&#124;")
-        .replace("\x60", "&#96;")
-        .replace("@", "&#64;")
-    )
+    return re.sub(r"[\\|<>@&\x60\[\]()!*]", lambda m: f"&#{ord(m.group(0))};", str(label))
 
 
 def _num(n):
@@ -82,6 +77,12 @@ def report(result, markdown=False):
             f"({_pct(s['delta_pct'])}) · {s['changed']} changed · {s['added']} added · "
             f"{s['removed']} removed · {s['error']} errors"
         )
+        d = result["diagnostics"]
+        if d["same_input_drift"]:
+            text.append(
+                "Same recorded input, different output: "
+                + ", ".join(_safe(v) for v in d["same_input_drift"])
+            )
         if result["warnings"]:
             text.append("Warnings: " + ", ".join(result["warnings"]))
         cols = ["Node ID", "Status", "Base ms", "Target ms", "Δ ms", "Δ %", "Reason"]

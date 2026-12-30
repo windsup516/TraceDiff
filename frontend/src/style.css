@@ -364,4 +364,25 @@ dialog[open]{animation:appear .16s ease-out}
   .wall-time{padding:0 10px}.panel-head{padding:10px}.wall-value{gap:6px}
   .table-tabs button{font-size:12px}.name-cell svg{display:none}
 }
+
+.leads,.leads>span,.leads button{display:flex;align-items:center;gap:8px;font-size:12px}
+.leads{padding:9px 20px;gap:10px;flex-wrap:wrap;border-top:1px solid var(--divider)}
+.leads>span{color:var(--secondary);font-weight:520;margin-right:6px}
+.leads>span svg{color:var(--brand)}
+.leads button{border:1px solid var(--line);padding:5px 9px;background:var(--raised);border-radius:7px;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.leads button svg{color:var(--muted)}
+.leads button strong{font-weight:440;color:var(--secondary);font-size:11.5px}
+.leads button:hover{background:var(--hover);border-color:var(--faint)}
+.detail-clue{color:var(--secondary);font-size:13px;margin-top:14px}
+.detail-clue button{color:var(--brand);margin-left:6px}
+@media(max-width:760px){.leads{padding:8px 10px;gap:6px}.leads>span{width:100%}.leads button{font-size:11px;gap:5px}.leads button strong{font-size:11px}.graph-wrap{height:min(86svh,820px);min-height:600px}}
+
+.node-bottom.long-time{font-size:10.5px}
+.node-bottom.long-time .node-latency{gap:3px;overflow:hidden;text-overflow:ellipsis}
+.node-bottom.long-time .node-note{font-size:10px}
+.node-bottom .node-latency{min-width:0;overflow:hidden}
+.node-bottom .node-latency>*{flex-shrink:0}
+.node-bottom .node-note{flex-shrink:0;max-width:68px}
+.wall-value{max-width:100%;overflow:auto;flex-shrink:0}
+.wall-value>*{flex-shrink:0}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:0s!important;transition-duration:0s!important}}

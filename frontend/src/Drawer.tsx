@@ -85,7 +85,7 @@ function CodeDiff({item,field,toggleIgnore}:{item:Item;field:Field;toggleIgnore:
   const visible=(only?lines.filter(row=>row.changed):lines).slice(0,3000)
   return <>
     <div className="diff-top">
-      <span>{!both?t('仅单侧有记录','One run only'):notComparable?t('执行失败，跳过输出判定','Failed call: output not scored'):
+      <span>{!both?t('仅单侧有记录','One run only'):!item.io_diff.comparable?t('仅元数据，无有效 IO 对比','Metadata only; I/O not scored'):notComparable?t('执行失败，跳过输出判定','Failed call: output not scored'):
         ops.length?t(ops.length+' 处变化',ops.length+' edits'):t('没有计入差异的字段','No scored changes')}</span>
       {!!ops.length&&<label className="inline-flex items-center gap-2"><input type="checkbox" checked={only} onChange={e=>setOnly(e.target.checked)}/>{t('仅显示变化','Changes only')}</label>}
     </div>
@@ -107,7 +107,7 @@ function CodeDiff({item,field,toggleIgnore}:{item:Item;field:Field;toggleIgnore:
       <h3><ListTree size={16}/>{t('变更路径','Changed paths')}</h3>
       {ops.slice(0,60).map(op=><div key={op.path} className="op">
         <span>{op.op}</span><code>{'/'+field+op.path}</code>
-        <button className="btn quiet small-btn" onClick={()=>toggleIgnore('/'+field+op.path)}><EyeOff size={13}/>{t('忽略','Ignore')}</button>
+        <button className="btn quiet small-btn" onClick={()=>toggleIgnore('/'+field+op.path)}><EyeOff size={13}/>{t('全局忽略','Ignore globally')}</button>
       </div>)}
     </div>}
     {ignored.length>0&&<p>{t('已按规则忽略，原始值仍可见：','Ignored by rules; raw values remain visible: ')}{ignored.slice(0,10).join(', ')}</p>}
@@ -134,6 +134,9 @@ export function Details({item,diff,initial,close,select,ignore}:{item:Item;diff:
         <span className="subtle">{item.reasons.map(x=>reason(x,t)).join(' · ')}</span>
       </div>
       <div className="detail-time"><span>{diff.base_run.version}</span><strong>{num(item.base?.latency_ms)} ms</strong><ArrowRight size={18}/><span>{diff.target_run.version}</span><strong>{num(item.target?.latency_ms)} ms</strong><Delta time={item.latency}/></div>
+      {diff.diagnostics.same_input_drift.includes(item.node_id)&&<p className="detail-clue">{t('记录的输入相同，但输出不同。优先核对本节点的实现、配置与外部依赖。','Recorded inputs match but outputs differ. Check this step, its configuration and external dependencies.')}</p>}
+      {diff.diagnostics.upstream_drift.filter(r=>r.node_id===item.node_id).map(r=><p className="detail-clue" key={r.node_id}>{t('输入与输出均变化，以下直接上游也有输出变化：','Both I/O changed. These parents also changed their output: ')}
+        {r.parents.map(id=><button key={id} onClick={()=>select(diff.nodes.find(n=>n.node_id===id)!)}>{id} ↗</button>)}</p>)}
       {captured.length>0&&<div className="warning-text">{t('有限采集','Limited capture')}: {captured.join(', ')}</div>}
     </div>
     <div className="detail-tabs">{(Object.keys(tabs) as Tab[]).map(k=>{

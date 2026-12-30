@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, BookOpen, ChartNoAxesCombined, ChevronDown, CircleCheck,
   FileUp, FolderOpen, GitCompareArrows, Languages, LoaderCircle, Moon, RefreshCw, Sun,
@@ -8,10 +8,11 @@ import {
  ConfigModal,ExportMenu,HelpModal,ImportModal,Popover,PreviewBanner,Selectors,SummaryBar,type Filter,
 } from './Controls'
 import {IconButton,Locale,reason,translate} from './core'
-import {Details} from './Drawer'
 import { Explore, matches, Trends } from './Explore'
 import Topology from './Topology'
 import type {Config,Item,Lang,Listing,Preview,Report,Tab} from './types'
+
+const Details=lazy(()=>import('./Drawer').then(module=>({default:module.Details})))
 
 function pref(key:string,defaultValue:string){
   try{return localStorage.getItem('tracediff.'+key)||defaultValue}catch{return defaultValue}
@@ -159,7 +160,7 @@ export default function App(){
       const data=await loadDiff([],config,files)
       setReport(data);setPreview(files);detail(null);refine('all');navigate('diff');close()
     }}/>}
-    {current&&report&&<Details key={current.node_id} diff={report} item={current} initial={active?.tab} close={()=>detail(null)} select={choose}
-      ignore={p=>setConfig(c=>({...c,ignore:[...new Set([...c.ignore,p])]}))}/>}
+    {current&&report&&<Suspense fallback={null}><Details key={current.node_id} diff={report} item={current} initial={active?.tab} close={()=>detail(null)} select={choose}
+      ignore={p=>setConfig(c=>({...c,ignore:[...new Set([...c.ignore,p])]}))}/></Suspense>}
   </Locale.Provider>
 }
