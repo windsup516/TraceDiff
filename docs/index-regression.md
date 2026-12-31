@@ -166,6 +166,16 @@ for group in ("baseline", "upgrade", "fixed"):
 
 [补测记录](https://windsup516.github.io/TraceDiff/field/#view=code&lang=zh&tab=lines&probe=label)里三行各执行一次。注意两件事：行事件只能证明对应位置被执行，不能代替断言返回值；其他改动还有未命中项，因此严格覆盖检查依然应该退出 1。若只看函数调用次数，这个分支盲区很容易被忽略。源码探针和批量计时是两套独立记录。
 
+### 在原版看板里看这 254 个节点
+
+解压[复现包](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip)，打开 **`replay/runtime/TraceDiff.html`**，不是顶层的案例导览。点击「导入 JSONL」，依次选择 `replay/records/source/` 中的 `doc-3.5.2.jsonl` 和 `doc-3.9.jsonl`，点击「开始对比」。在桌面版调用图的「定位节点」里输入 `TocTreeprocessor.run`，按回车。
+
+![原版看板将 254 个节点中的 5 个显示在当前视口，共 6 条边](screenshots/react-flow-neighborhood.png)
+
+为什么只有 5 个节点？选中函数之外，上游是 `Markdown.convert`，下游显示三个相邻函数。箭头比一棵五节点树多两条，因为其中两个下游也被 `Markdown.convert` 直接调用。**从某函数可达，不等于仅由它调用。** 缩小显示范围时，看板不会用虚构的直连边代替省略的路径。点「导出报告 → JSON」仍能在 `nodes` 和 `edges` 中找到全部 254 个节点、325 条边。
+
+还有一种容易误判的情况：两次运行分别是 `A → B` 和 `B → A`，合在一起却有环。报告保留两条边，合并视图优先画目标的方向。会形成环的历史边带有 `layout: false`，切到「基准」仍能看到它。下方有[独立复现](#graph-replay)，以及穷举四个带标签节点的全部 294,849 对有向无环图来检查合并规则的脚本。
+
 ## 给修复写一个能失败的测试
 
 只按路径和锚点组成的章节 ID 复用，原文档上可以做到零重建，64 条排名也没变。可它已经漏了上面四条标题更新。如果用同一批语料调好参数，又只用同一批查询来验收，很容易把这个策略保留下来。
@@ -248,5 +258,101 @@ The second snapshot exposes a bad fix. Reusing every entry with the same ID miss
 **How to reproduce.** Unzip the kit. The three standard-library Python snippets above can each be run from its root. The first runs the bundled wheels in separate processes, the second computes nearest-rank percentiles from the 180 saved traces, and the third compares the ordered result lists in the contract archive. For all checks run `python3 -I -B replay/verify.py`. To recompute the index from source documents run `python3 -I -B replay/replay.py`. To take new measurements add `--samples 60 --save my-run` with a new output directory.
 
 The original warm trials rotated the six permutations of three strategies, 60 trials per strategy, on CPython 3.12.13 / macOS arm64. They included SDK recording and excluded loading and rendering. A separate single-document probe captured source-line events. It is not part of the timing benchmark. The original v0.4.0 viewer and CLI, the case-specific guide and its source code, raw records, upstream references and licenses are all in the kit.
+
+### Reading an execution diff in React Flow
+
+The [replay kit](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip) contains two HTML files. Open **`replay/runtime/TraceDiff.html`** for the released viewer, not the guide at the top level. On desktop, choose **Open JSONL**, load `replay/records/source/doc-3.5.2.jsonl` and `doc-3.9.jsonl` in that order, click **Compare files**, and search for `TocTreeprocessor.run` in **Find node**. Press Enter.
+
+![The released viewer showing one neighborhood from a 254-node report](screenshots/react-flow-neighborhood.png)
+
+The call graph says **5/254 nodes · 6 edges**. Why six edges on five nodes? Two callees of the selected function are also called directly by `Markdown.convert`. A tree would either duplicate those nodes or hide those extra calls. This [neighborhood view](../frontend/src/Topology.tsx#L286-L356) takes at most three direct neighbors per side, then uses recorded layout edges between the selected nodes. It does not invent shortcuts through omitted nodes. **Export → JSON** still contains 254 nodes and 325 edges.
+
+<a id="graph-replay"></a>
+
+### What if the union is cyclic?
+
+This is a separate synthetic check, not an event from the Markdown runs. In an empty directory, save the following as `reorder.py` and run `python3 reorder.py` once. The script refuses to overwrite either trace.
+
+```python
+import json
+from pathlib import Path
+
+for version, order in [('base', 'AB'), ('target', 'BA')]:
+    meta = dict(schema_version=1, version=version, case_id='reorder',
+                run_id=version, status='ok')
+    rows = [dict(meta, type='node', node_id=k, name=k,
+                 parent_id=order[i-1] if i else None, input={}, output={},
+                 start_us=1000*i, latency_ms=1, error=None)
+            for i, k in enumerate(order)]
+    rows.append(dict(meta, type='run_end', node_count=2, duration_ms=2,
+                     started_at='2026-01-01T00:00:00Z'))
+    with Path(version+'.jsonl').open('x', encoding='utf-8') as f:
+        for row in rows:
+            print(json.dumps(row), file=f)
+```
+
+Open `base.jsonl` and `target.jsonl` in the [released viewer](https://windsup516.github.io/TraceDiff/?lang=en). **Base** shows A → B. **Target** and **Merged** show B → A. Each run is a DAG. The union is not. **Export → JSON** retains the evidence:
+
+```json
+[
+  {"source":"A","target":"B","status":"removed","layout":false},
+  {"source":"B","target":"A","status":"added","layout":true}
+]
+```
+
+[Python](../tracediff/engine/topology.py) and the [browser comparator](../frontend/src/standalone.ts#L567-L601) prioritize target edges, then consider old-only edges in a deterministic order. An old edge is excluded from merged layout if it would close a directed cycle. The report raises `HISTORICAL_CYCLE`; the edge remains in the data and in the Base view. This is a display policy, not a minimum-edge-removal algorithm. The [topology tests](../tests/engine/test_topology.py) include the reversal as T08.
+
+<details>
+<summary>Check all 294,849 ordered pairs of four-node DAGs (Python, no extra packages)</summary>
+
+Run this from the repository root with `python3` (3.10+; assertions enabled). Every acyclic graph is a subset of some topological ordering. Enumerate all 24 orders independently of the merge implementation and deduplicate their subgraphs. This yields 543 distinct labeled DAGs. For each ordered pair, check the report, the edge classifications, preservation of the target DAG, and that restoring any excluded edge would form a cycle. These tiny graphs test logic, not rendering speed.
+
+```python
+"""Check the layout projection for every ordered pair of DAGs on four labels."""
+
+from itertools import permutations, product
+from tracediff.engine.topology import merge_edges
+
+labels = "ABCD"
+arcs = list(permutations(labels, 2))
+# A small independent oracle: exactly the subgraphs of the 24 total orders.
+dags = set()
+for order in permutations(labels):
+    forward = [e for e in arcs if order.index(e[0]) < order.index(e[1])]
+    for bits in product([False, True], repeat=len(forward)):
+        dags.add(frozenset(e for e, keep in zip(forward, bits) if keep))
+
+
+def index(edges):
+    return {
+        k: {"parent_id": None, "depends_on": sorted(a for a, b in edges if b == k)}
+        for k in labels
+    }
+
+
+graphs = [(edges, index(edges)) for edges in dags]
+cycles = 0
+for (old, left), (new, right) in product(graphs, repeat=2):
+    result = merge_edges(left, right)
+    report = {(e["source"], e["target"]) for e in result}
+    drawn = frozenset((e["source"], e["target"]) for e in result if e["layout"])
+    assert report == old | new and len(result) == len(report)
+    for e in result:
+        arc = e["source"], e["target"]
+        status = (
+            "unchanged" if arc in old & new else "added" if arc in new else "removed"
+        )
+        assert e["status"] == status
+    assert new <= drawn and drawn in dags
+    assert (drawn != report) == (old | new not in dags)
+    assert all(drawn | {edge} not in dags for edge in report - drawn)
+    cycles += (old | new) not in dags
+
+print(len(graphs), len(graphs) ** 2, cycles)
+```
+
+Expected: `543 294849 231362`. The last number counts pairs whose union contains a cycle. It says nothing about how frequently this happens in applications.
+
+</details>
 
 *作者自研项目的公开实验，使用 AI 协作编写和整理，含可运行的校验代码。导览不是新版产品界面。 / Author’s project, developed and documented with AI assistance. The guided replay is distinct from the released viewer.*
