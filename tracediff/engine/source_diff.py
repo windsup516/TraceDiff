@@ -5,11 +5,46 @@ from __future__ import annotations
 from collections import Counter
 from difflib import SequenceMatcher
 
+MAX_LINE_PAIRS = 1_000_000
 
-def _hits(node, lines):
+
+def _edits(left, right):
+    """Mirrored by frontend/src/sequence.ts, including the large-window policy."""
+    old, new = [x[1] for x in left], [x[1] for x in right]
+    before, after = [], []
+    if len(old) == len(new) and Counter(old) == Counter(new):
+        # A permutation has no canonical delete/insert direction. Include
+        # every displaced slot (including definitions crossed by assignments).
+        for x, y in zip(left, right, strict=True):
+            if x[1] != y[1]:
+                before.append(x)
+                after.append(y)
+        return before, after, False
+    start, x, y = 0, len(old), len(new)
+    if x * y > MAX_LINE_PAIRS:
+        while start < min(x, y) and old[start] == new[start]:
+            start += 1
+        while min(x, y) > start and old[x - 1] == new[y - 1]:
+            x -= 1
+            y -= 1
+    a, b = old[start:x], new[start:y]
+    if not a or not b or len(a) * len(b) > MAX_LINE_PAIRS:
+        # For a huge ambiguous window there is evidence of a source edit
+        # but no reliable location for a missed-line verdict.
+        return left[start:x], right[start:y], not set(a).isdisjoint(b)
+    for op, i, j, k, end in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op != "equal":
+            before.extend(left[start + i : start + j])
+            after.extend(right[start + k : start + end])
+    return before, after, False
+
+
+def _hits(node, lines, limited):
     """[] is no line hit; None means we have no line-level measurements."""
     if not node:
         return []
+    if limited:
+        return None
     profile = node.get("profile", {})
     if "hit_lines" in profile:
         observed = set(profile["hit_lines"])
@@ -36,11 +71,12 @@ def uncovered(edit):
 
 
 def incompatible_indexes(left, right):
-    # Legacy manifests put headers inside functions and did not index classes.
+    # v0.2 put headers inside functions. v0.3 scoped definitions but lost
+    # logical joins. Neither fingerprint can be converted without source.
     return (
         len(
             {
-                "scope" in symbol
+                ("scope" in symbol, row.get("source_format"))
                 for index in (left, right)
                 for row in index.values()
                 for symbol in row.get("source_index", ())
@@ -50,12 +86,16 @@ def incompatible_indexes(left, right):
     )
 
 
-def profile_reasons(a, b):
+def profile_reasons(a, b, same_format):
     left, right = a.get("profile"), b.get("profile")
     if not left or not right:
         return []
     result = []
-    if ("scope" in left) == ("scope" in right) and left["code_hash"] != right["code_hash"]:
+    if (
+        same_format
+        and ("scope" in left) == ("scope" in right)
+        and left["code_hash"] != right["code_hash"]
+    ):
         result.append("code_changed")
     if left["calls"] != right["calls"]:
         result.append("calls_changed")
@@ -76,22 +116,9 @@ def source_changes(left, right):
             continue
         old_lines = (before or {}).get("lines", [])
         new_lines = (after or {}).get("lines", [])
-        old, new = [x[1] for x in old_lines], [x[1] for x in new_lines]
-        prev, cur = [], []
-        if len(old) == len(new) and Counter(old) == Counter(new):
-            # A pure permutation has no canonical delete/insert direction.
-            # Report each moved slot, including bindings crossed by an assignment.
-            for x, y in zip(old_lines, new_lines, strict=True):
-                if x[1] != y[1]:
-                    prev.append(x)
-                    cur.append(y)
-        else:
-            for op, i, j, k, end in SequenceMatcher(None, old, new).get_opcodes():
-                if op != "equal":
-                    prev.extend(old_lines[i:j])
-                    cur.extend(new_lines[k:end])
+        prev, cur, limited = _edits(old_lines, new_lines)
         record = after or before
-        metadata = {}
+        metadata = {"alignment_limited": True} if limited else {}
         for side, symbol, changed in (("before", before, prev), ("after", after, cur)):
             nos = {row[0] for row in changed}
             marks = [b for b in (symbol or {}).get("bindings", ()) if b[0] in nos]
@@ -110,8 +137,8 @@ def source_changes(left, right):
                 "kind": "added" if not before else "removed" if not after else "edited",
                 "executed_before": key in left,
                 "executed_after": key in right,
-                "hit_before": _hits(left.get(key), prev),
-                "hit_after": _hits(right.get(key), cur),
+                "hit_before": _hits(left.get(key), prev, limited),
+                "hit_after": _hits(right.get(key), cur, limited),
                 "before_lines": [x[0] for x in prev],
                 "after_lines": [x[0] for x in cur],
                 "before_text": [x[2] for x in prev if len(x) > 2],

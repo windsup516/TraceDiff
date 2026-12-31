@@ -20,7 +20,19 @@ from .sources import SourceIndex, file_stamp
 def command(args, case, directory):
     cli = Path(sys.argv[0]).resolve()
     prefix = [str(cli)] if cli.suffix == ".pyz" else ["-m", "tracediff"]
-    cmd = [sys.executable, *prefix, "run", "--dir", str(directory), "--case", case]
+    # A save must not re-enable the project directory or site configuration
+    # when the watcher was started with isolated/safe import semantics.
+    flags = []
+    if sys.flags.isolated:
+        flags.append("-I")
+    else:
+        if sys.flags.ignore_environment:
+            flags.append("-E")
+        if getattr(sys.flags, "safe_path", False):
+            flags.append("-P")
+    if sys.flags.no_site:
+        flags.append("-S")
+    cmd = [sys.executable, *flags, *prefix, "run", "--dir", str(directory), "--case", case]
     if args.root:
         cmd.extend(["--root", args.root])
     if args.label:

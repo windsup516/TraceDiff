@@ -130,3 +130,29 @@ def test_preview_preserves_raw_timing_without_a_spurious_slowdown(server, run, n
     assert result["summary"]["trend"] == "incomparable"
     assert result["summary"]["delta_pct"] == 800
     assert result["warnings"] == ["CAPTURE_MODE_MISMATCH"]
+
+
+def test_trends_rejects_same_version_in_cli_and_http(server, capsys):
+    assert (
+        main(
+            [
+                "trends",
+                "v1",
+                "v1",
+                "--demo",
+                "--case",
+                "chat-normal",
+                "--fail-on",
+                "regression,insufficient,skipped",
+                "--format",
+                "json",
+            ]
+        )
+        == 2
+    )
+    message = capsys.readouterr()
+    assert not message.out and "SAME_VERSION" in message.err
+    with pytest.raises(HTTPError) as exc:
+        fetch(server, "/api/trends?base=v1&target=v1&case=chat-normal")
+    assert exc.value.code == 400
+    assert json.load(exc.value)["error"]["code"] == "SAME_VERSION"

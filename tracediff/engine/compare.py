@@ -16,7 +16,7 @@ from .validation import check_thresholds, parents, validate_run
 STATES = ("unchanged", "changed", "added", "removed", "error", "unresolved")
 
 
-def _node(a, b, config, comparable, alignment, uncertain):
+def _node(a, b, config, comparable, alignment, uncertain, same_format):
     tentative = bool(alignment and alignment["method"] == "position")
     row = b or a
     time = latency(
@@ -43,7 +43,7 @@ def _node(a, b, config, comparable, alignment, uncertain):
             reasons.append("recovered")
         if a["name"] != b["name"]:
             reasons.append("renamed")
-        reasons.extend(profile_reasons(a, b))
+        reasons.extend(profile_reasons(a, b, same_format))
         if set(before) - uncertain != set(after) - uncertain:
             reasons.append("parents_changed")
         if uncertain_parent:
@@ -69,11 +69,12 @@ def _node(a, b, config, comparable, alignment, uncertain):
         **({"alignment": alignment} if alignment else {}),
         "name": row["name"],
         "status": status,
-        "exact_match": not (
+        "exact_match": same_format
+        and not (
             reasons
             or incomplete
             or io["ignored"]
-            or any(n.get("capture_warnings") for n in (a, b) if n)
+            or any(n.get("capture_warnings") or n.get("process") for n in (a, b) if n)
         )
         and time["trend"] == "equal",
         "reasons": reasons,
@@ -109,8 +110,11 @@ def compare(
     if uncertain:
         warnings.append("AMBIGUOUS_ALIGNMENT")
     comparable = timing_check["status"] != "incomparable"
+    same_format = not incompatible_indexes(left, right)
     nodes = [
-        _node(left.get(k), right.get(k), config, comparable, alignment.get(k), uncertain)
+        _node(
+            left.get(k), right.get(k), config, comparable, alignment.get(k), uncertain, same_format
+        )
         for k in sorted(left.keys() | right.keys())
     ]
     edges = merge_edges(left, right)
@@ -119,11 +123,13 @@ def compare(
     for edge in edges:
         if edge["source"] in uncertain or edge["target"] in uncertain:
             edge["scored"] = False
-    if incompatible_indexes(left, right):
+    if not same_format:
         warnings.append("SOURCE_INDEX_MISMATCH")
         changes = []
     else:
         changes = source_changes(left, right)
+    if any(e.get("alignment_limited") for e in changes):
+        warnings.append("SOURCE_ALIGNMENT_LIMIT")
     a, b = base["meta"], target["meta"]
     overall = latency(
         a["duration_ms"], b["duration_ms"], threshold_pct, min_delta_ms, comparable=comparable

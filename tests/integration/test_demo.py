@@ -46,6 +46,26 @@ def test_429_demo():
     assert d["target_run"]["status"] == "ok"
 
 
+def test_cross_language_checkout_opens_without_toolchains():
+    from tracediff.report import gate
+
+    store = Catalog.demo()
+    result = compare(store.get("cart-node"), store.get("cart-go"))
+    assert result["timing_check"]["status"] == "unverified"
+    assert result["summary"]["output_drifts"] == 2
+    assert result["diagnostics"]["same_input_drift"] == ["shipping"]
+    assert result["diagnostics"]["upstream_drift"] == [
+        {"node_id": "invoice", "parents": ["shipping"]}
+    ]
+    assert gate(result, "error,output,skipped")["failed"] == ["output"]
+    nodes = {n["node_id"]: n for n in result["nodes"]}
+    assert nodes["shipping"]["io_diff"]["output_ops"] == [
+        {"op": "replace", "path": "/fee_cents", "before": 0, "after": 600}
+    ]
+    assert nodes["invoice"]["target"]["output"] == {"total_cents": 10600}
+    assert not nodes["process"]["io_diff"]["comparable"]
+
+
 def test_fixtures_do_not_drift():
     from pathlib import Path
 

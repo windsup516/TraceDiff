@@ -122,14 +122,9 @@ export default function App() {
           !data.watch &&
           existing.length === 2 &&
           existing.every((id) => data.runs.some((m) => m.run_id === id))
-        const first =
-          data.demo && (example === 'compute' || (standalone && !example))
-            ? ['energy-v1', 'energy-v2']
-            : data.demo && example === '429'
-              ? ['demo-v1', 'demo-429']
-              : data.target
-                ? [data.base || data.target, data.target]
-                : []
+        const chosen =
+          data.demo && scenarios.find((o) => o.key === (example || (standalone ? 'compute' : 'gateway')))
+        const first = chosen ? chosen.pair : data.target ? [data.base || data.target, data.target] : []
         const ids = valid ? [...existing] : first
         if (data.watch && existing.length && data.target) {
           // Preserve the selected function and filter while stepping through saves.
@@ -234,6 +229,12 @@ export default function App() {
       ),
     },
     {
+      key: 'cart',
+      pair: ['cart-node', 'cart-go'],
+      label: t('跨语言订单', 'Cross-language checkout'),
+      note: t('Node.js → Go，定位多收的 6 元运费', 'Node.js → Go: trace a ¥6 shipping error'),
+    },
+    {
       key: '429',
       pair: ['demo-v1', 'demo-429'],
       label: t('429 降级', '429 fallback'),
@@ -244,7 +245,9 @@ export default function App() {
   const title = demo
     ? pair[1]?.startsWith('energy-')
       ? t('电费计算系统', 'Electricity billing')
-      : t('多模型 API 网关', 'Multi-model API gateway')
+      : pair[1]?.startsWith('cart-')
+        ? t('跨语言订单计算', 'Cross-language checkout')
+        : t('多模型 API 网关', 'Multi-model API gateway')
     : report?.target_run.case_id || t('本地运行对比', 'Local traces')
   const firstRun = !demo && !imported && pair.length === 2 && pair[0] === pair[1]
 
@@ -460,6 +463,19 @@ export default function App() {
         )}
         {report && !err ? (
           <>
+            {page === 'diff' && report.target_run.measurement?.collector.startsWith('exec') && (
+              <p className="notice command-note">
+                {demo && scenario?.key === 'cart'
+                  ? t(
+                      '同一笔 100 元订单，Go 版多收了 6 元。点「运费计算」查看差异。总耗时包含进程启动，极短步骤可能显示为 0，单次运行不能代表语言性能。',
+                      'The Go version charges ¥6 extra on a ¥100 order. Open Shipping to see why. Totals include startup. Short steps may round to zero. This is not a language benchmark.',
+                    )
+                  : t(
+                      '总耗时包含进程启动和等待。请确认两次运行使用了可比的输入和环境。',
+                      'Wall time includes process startup and waits. Verify the workloads and runtime environments before comparing speed.',
+                    )}
+              </p>
+            )}
             {page === 'diff' && report.warnings.length > 0 && (
               <div className="notice warning">
                 <AlertTriangle size={16} />
@@ -499,11 +515,11 @@ export default function App() {
               <h2>{t('还没有可用的运行记录', 'No completed runs yet')}</h2>
               <p>
                 {t(
-                  '用 watch 运行自己的 Python 脚本，或导入两份 JSONL。',
-                  'Run your own Python script with watch or open two JSONL files.',
+                  '用 exec 运行任意本地命令，或用 watch 跟踪 Python 脚本。也可以直接导入两份 JSONL。',
+                  'Run a local command with exec, profile Python with watch, or open two JSONL files.',
                 )}
               </p>
-              <code>python3 -m tracediff watch main.py</code>
+              <code>python3 -m tracediff exec -- node app.js</code>
               <div className="flex items-center gap-3">
                 <button className="btn" onClick={refresh}>
                   <RefreshCw size={15} />

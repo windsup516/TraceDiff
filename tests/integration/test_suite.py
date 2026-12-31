@@ -102,3 +102,23 @@ def test_suite_names_gates_without_evidence_and_can_require_them(tmp_path, node,
     assert main([*args, "output,skipped", "--format", "json"]) == 1
     case = json.loads(capsys.readouterr().out)["cases"][0]
     assert case["failed"] == ["skipped"] and case["skipped"] == ["output"]
+
+
+def test_strict_suite_limits_node_hints_and_reports_missing_outputs(tmp_path, run, node, capsys):
+    for label in ("v1", "v2"):
+        nodes = [
+            node(f"step-{i:03}", None, output=None, capture_gaps={"output": [""]})
+            for i in range(52)
+        ]
+        data = run(*nodes, run_id=label, version=label)
+        (tmp_path / (label + ".jsonl")).write_text(dump_run(data))
+    args = ["suite", "v1", "v2", "--dir", str(tmp_path), "--fail-on", "output,skipped"]
+    assert main(args) == 1
+    output = capsys.readouterr().out
+    assert "Unverified output: step-000" in output and "step-051" not in output
+    assert main([*args, "--format", "json"]) == 1
+    case = json.loads(capsys.readouterr().out)["cases"][0]
+    assert case["unverified_io"]["output"] == {
+        "count": 52,
+        "nodes": [f"step-{i:03}" for i in range(40)],
+    }

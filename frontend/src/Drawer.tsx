@@ -4,6 +4,7 @@ import { diffWordsWithSpace } from 'diff'
 import { Badge, CopyButton, Delta, displayName, Modal, num, reason, useT } from './core'
 import { captureGaps, frameOnly, missingReturn } from './evidence'
 import { ProfilePanel } from './Profile'
+import { splitLines } from './sequence'
 import type { Field, Item, Json, Op, Report, Side, Tab } from './types'
 
 type Row = { left?: string; right?: string; path: string; changed?: boolean; hint?: string }
@@ -13,10 +14,9 @@ const isObject = (v: Value): v is Record<string, Json> =>
 const ptr = (k: string) => k.replaceAll('~', '~0').replaceAll('/', '~1')
 const pretty = (v: Value) => JSON.stringify(v, null, 2) ?? ''
 const sides = ['base', 'target'] as const
-const split = (s: string) => s.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) ?? []
 function textRows(op: Op): Row[] {
-  const left = split(String(op.before)),
-    right = split(String(op.after))
+  const left = splitLines(String(op.before)),
+    right = splitLines(String(op.after))
   const rows: Row[] = []
   for (const l of op.lines || []) {
     const [i, j] = l.base,
@@ -24,9 +24,18 @@ function textRows(op: Op): Row[] {
     for (let offset = 0; offset < Math.max(j - i, m - k); offset++) {
       const a = i + offset < j ? left[i + offset] : undefined
       const b = k + offset < m ? right[k + offset] : undefined
+      const end = /(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])$/
+      const showEnd = a !== b && a?.replace(end, '') === b?.replace(end, '')
       const line = (value: string | undefined) =>
-        value?.replace(/\r\n$|\n$|\r$/, (end) =>
-          a?.trimEnd() === b?.trimEnd() && a !== b ? end.replace('\r', '␍').replace('\n', '↵') : '',
+        value?.replace(end, (suffix) =>
+          showEnd
+            ? JSON.stringify(suffix)
+                .slice(1, -1)
+                .replace(
+                  /[\x85\u2028\u2029]/g,
+                  (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'),
+                )
+            : '',
         )
       rows.push({ left: line(a), right: line(b), path: op.path, changed: l.op !== 'equal' })
       if (rows.length > 3000) return rows
@@ -136,6 +145,17 @@ function CodeDiff({
     if (!both) return t('仅单侧有记录', 'One run only')
     if (item.alignment?.method === 'position')
       return t('仅按顺序展示，未判定 I/O 差异', 'Positional preview only; I/O not scored')
+    if (present.some((n) => n.process)) {
+      if (field === 'input')
+        return t('进程模式不保存参数或标准输入。', 'Process mode does not record arguments or stdin.')
+      if (item.base?.process?.stdout !== item.target?.process?.stdout)
+        return t('标准输出采集格式不同，未判定差异。', 'Stdout formats differ; output not scored.')
+      if (!item.target?.process?.stdout)
+        return t(
+          '进程仅记录计时和退出码。查看子步骤，或使用 --stdout json。',
+          'Timing and exit code only. Inspect child steps or use --stdout json.',
+        )
+    }
     if (present.some(frameOnly))
       return t(
         '模块和类体只记录执行过程，不计入业务 I/O。',
@@ -330,6 +350,12 @@ export function Details({
         <div className="flex items-center gap-3 flex-wrap">
           <Badge state={item.status} />
           <code>{item.node_id}</code>
+          {(item.base?.process || item.target?.process) && (
+            <span className="subtle">
+              {t('退出码', 'Exit code')} {item.base?.process?.exit_code ?? '—'} →{' '}
+              {item.target?.process?.exit_code ?? '—'}
+            </span>
+          )}
           <span className="subtle">{item.reasons.map((x) => reason(x, t)).join(' · ')}</span>
         </div>
         <div className="detail-time">

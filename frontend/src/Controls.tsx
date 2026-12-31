@@ -385,8 +385,8 @@ export function SummaryBar({
         title={
           diff.timing_check.status === 'unverified'
             ? t(
-                '两侧均无完整运行环境记录，按原规则比较。',
-                'Runtime unverified. Using legacy thresholds.',
+                '被测程序的运行环境未核实，仍按设定阈值比较。',
+                'Target runtime unverified. Applying configured thresholds.',
               )
             : measurementLabel(diff.base_run, t) + ' → ' + measurementLabel(diff.target_run, t)
         }
@@ -575,9 +575,10 @@ export function HelpModal({ close }: { close: () => void }) {
   const t = useT()
   const sample = snippet(t)
   const offline = import.meta.env.MODE === 'standalone'
-  const watch = offline
-    ? `python3 TraceDiff-${version}.pyz watch main.py`
-    : 'python3 -m tracediff watch main.py'
+  const localBuild = version.includes('+')
+  const launcher = offline ? `python3 TraceDiff-${version}.pyz` : 'python3 -m tracediff'
+  const watch = `${launcher} watch main.py`
+  const command = `${launcher} exec -- node app.js`
   return (
     <Modal title={t('接入自己的项目', 'Connect your project')} onClose={close} wide>
       <div className="dialog-body stack">
@@ -586,7 +587,12 @@ export function HelpModal({ close }: { close: () => void }) {
           {t('普通 Python 项目 · 无需改代码', 'Plain Python project · no code changes')}
         </h3>
         <p>
-          {offline ? (
+          {offline && localBuild ? (
+            t(
+              '将配套的开发版 .pyz 文件放到项目目录，用 Python 3.10+ 运行。',
+              'Place the matching development .pyz file in your project and run it with Python 3.10+.',
+            )
+          ) : offline ? (
             <>
               <a
                 href={`https://github.com/windsup516/TraceDiff/releases/download/v${version}/TraceDiff-${version}.pyz`}
@@ -625,6 +631,26 @@ export function HelpModal({ close }: { close: () => void }) {
           {t(
             '默认记录函数耗时。Python 3.12+ 可加 --hits 检查修改行是否执行；需要逐行计时再用 --lines，开销更高。两次采集请保持相同选项。',
             'Function timing is the default. On Python 3.12+, add --hits for line presence or --lines for higher-cost line timing. Use the same options for both runs.',
+          )}
+        </p>
+        <h3>
+          <CodeXml size={17} />
+          {t('任意语言 · 直接运行命令', 'Any language · run your command')}
+        </h3>
+        <p>
+          {t(
+            `把 node app.js 换成自己的启动命令，例如 java Main 或 ./solver。修改前后各运行一次，再用 ${launcher} 打开对比。`,
+            `Replace node app.js with java Main, ./solver or your own command. Run before and after the edit, then open the comparison with ${launcher}.`,
+          )}
+        </p>
+        <div className="sample">
+          <CopyButton value={command} />
+          <pre>{command}</pre>
+        </div>
+        <p>
+          {t(
+            '默认只测整个进程。要对比输出，在 -- 前加 --stdout json 或 --stdout text。要看内部步骤，使用 --steps 上报计时，或用 otel 对比已有的两份 OTLP/JSON。',
+            'The default measures the whole process. Add --stdout json or --stdout text before -- to compare output. For internal timings, emit events with --steps or compare two OTLP/JSON exports with otel.',
           )}
         </p>
         <details>

@@ -175,6 +175,33 @@ def test_error_is_not_an_observed_output(run, node):
     assert gate(d, "input,output,error")["failed"] == ["error"]
 
 
+@pytest.mark.parametrize("kind", ["legacy-metadata", "failed"])
+def test_mixed_evidence_cannot_pass_a_strict_output_check(run, node, kind):
+    helper = node("helper", None)
+    base = run(helper, node("route", None))
+    if kind == "legacy-metadata":
+        other = node("route", None, input=None, output=None, capture_warnings=["METADATA_ONLY"])
+    else:
+        other = node(
+            "route",
+            None,
+            status="error",
+            output=None,
+            error={"type": "Error", "message": "fail", "stack": ""},
+        )
+    target = run(helper, other)
+    for a, b in ((base, target), (target, base)):
+        d = compare(a, b)
+        verdict = gate(d, "input,output,skipped")
+        assert verdict["skipped"] == (
+            ["input", "output"] if kind == "legacy-metadata" else ["output"]
+        )
+        assert verdict["failed"] == ["skipped"]
+        assert not d["summary"]["output_drifts"]
+    target["nodes"][0]["output"] = 42
+    assert gate(compare(base, target), "output,skipped")["failed"] == ["output"]
+
+
 def test_no_relative_trend_judgment_for_an_undersized_cohort(run, node):
     a = run(node("job", None))
     b = run(node("job", None), run_id="b", version="next")

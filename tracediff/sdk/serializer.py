@@ -7,6 +7,8 @@ import math
 import re
 from itertools import islice
 
+from ..storage.reader import UNSAFE_NUMBER
+
 _DEFAULTS = {
     "authorization",
     "proxyauthorization",
@@ -40,8 +42,9 @@ def key_name(key: str) -> str:
 
 
 class Snapshot:
-    def __init__(self, mode, redact_keys, max_chars):
+    def __init__(self, mode, redact_keys, max_chars, *, portable=False):
         self.mode = mode
+        self.portable = portable
         self.keys = _DEFAULTS | {key_name(k) for k in redact_keys}
         self.max_chars = max_chars
         self.warnings = set()
@@ -108,6 +111,13 @@ class Snapshot:
             if budget < 0 or depth > 24:
                 missing()
                 return "[TRUNCATED]"
+            if self.portable and (
+                value is UNSAFE_NUMBER or (type(value) in (int, float) and abs(value) > 2**53 - 1)
+            ):
+                # An imported step must not silently change value in JSON.parse.
+                # Keep complete siblings comparable, not the rounded identifier.
+                missing("UNSAFE_NUMBER")
+                return None
             if value is None or type(value) in (int, bool):
                 return value
             if type(value) is float and math.isfinite(value):
@@ -190,3 +200,22 @@ class Snapshot:
         finally:
             if field in self.gaps:
                 self.gaps[field].sort()
+
+
+def capture_fields(fields, with_io, failed):
+    """Independent fields for OTLP and explicit command steps. Absent is not JSON null."""
+    if not with_io:
+        return None, None, {}, ["METADATA_ONLY"]
+    snap = Snapshot("full", (), 65536, portable=True)
+
+    def capture(key):
+        if key not in fields:
+            snap.gaps[key] = [""]
+            return None
+        return snap.take(fields[key], key)
+
+    inp = capture("input")
+    out = None if failed else capture("output")
+    if snap.known:
+        inp = snap.scrub(inp, "input")
+    return inp, out, snap.gaps, sorted(snap.warnings)

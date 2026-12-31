@@ -566,3 +566,121 @@ def test_otlp_output_gaps_do_not_invalidate_alignment_or_hide_a_visible_edit(tmp
         {"op": "replace", "path": "/fee", "before": 0, "after": 600}
     ]
     assert gate(d, "output,skipped")["failed"] == ["output"]
+
+
+@pytest.mark.parametrize("field", ["input", "output"])
+@pytest.mark.parametrize("omit_both", [False, True])
+def test_partial_otlp_never_uses_another_spans_complete_fields_as_proof(tmp_path, field, omit_both):
+    from tracediff.report import gate
+
+    route = lookup(3, None, None, key="route")
+    route["attributes"] = [
+        a
+        for a in route["attributes"]
+        if a["key"] == "tracediff.node_id" or (not omit_both and a["key"] != "tracediff." + field)
+    ]
+    left, right = otel_pair(
+        tmp_path,
+        [lookup(1, None, None, key="route"), lookup(2, "ok", 1, key="helper")],
+        [route, lookup(4, "ok", 1, key="helper")],
+    )
+    for a, b in ((left, right), (right, left)):
+        d = compare(a, b)
+        io = next(n["io_diff"] for n in d["nodes"] if n["node_id"] == "route")
+        assert io[field + "_incomplete"] and not io[field + "_changed"]
+        rule = gate(d, "input,output,skipped")
+        assert rule["failed"] == ["skipped"]
+        assert rule["skipped"] == (["input", "output"] if omit_both else [field])
+    right["nodes"][1]["output"] = 42
+    if field == "output":
+        assert gate(compare(left, right), "output,skipped")["failed"] == ["output"]
+
+
+def test_missing_otlp_output_keeps_the_alignment_input(tmp_path):
+    from tracediff.report import gate
+
+    partial = lookup(4, "A", 1)
+    partial["attributes"].pop()
+    a, b = otel_pair(tmp_path, [lookup(1, "A", 1), lookup(2, "B", 2)], [lookup(3, "B", 2), partial])
+    d = compare(a, b)
+    assert all(n["alignment"]["method"] == "input" for n in d["nodes"])
+    assert not d["summary"]["output_drifts"]
+    assert gate(d, "input,output,skipped")["skipped"] == ["output"]
+
+
+def test_output_can_be_checked_when_only_inputs_are_missing(tmp_path):
+    from tracediff.report import gate
+
+    span_a, span_b = lookup(1, "secret", None), lookup(2, "secret", 0)
+    for item in (span_a, span_b):
+        item["attributes"].pop(0)
+    d = compare(*otel_pair(tmp_path, [span_a], [span_b]))
+    assert d["summary"]["output_drifts"] == 1
+    assert gate(d, "input,output,skipped")["failed"] == ["output", "skipped"]
+    assert gate(d, "input,output,skipped")["skipped"] == ["input"]
+
+
+def test_ambiguous_missing_payload_is_not_hidden_by_an_unrelated_match(tmp_path):
+    from tracediff.report import gate
+
+    a = [lookup(1, "same", 0), lookup(2, "same", 0), lookup(3, "ok", 0, key="known")]
+    b = [lookup(4, "same", 0), lookup(5, "same", 0), lookup(6, "ok", 0, key="known")]
+    b[1]["attributes"].pop()
+    result = compare(*otel_pair(tmp_path, a, b))
+    assert result["summary"]["ambiguous"] == 2
+    assert gate(result, "output,skipped")["skipped"] == ["output"]
+
+
+def test_strict_missing_evidence_identifies_the_node_not_its_payload(tmp_path, capsys):
+    complete = [lookup(1, "private-a", 30, key="helper"), lookup(2, "private-b", 1, key="route")]
+    a = write(tmp_path / "a.json", export(*complete))
+    complete[1]["attributes"] = [
+        attr for attr in complete[1]["attributes"] if attr["key"] != "tracediff.output"
+    ]
+    b = write(tmp_path / "b.json", export(*complete))
+    for mode in ("text", "impact", "json"):
+        args = ["otel", str(a), str(b), "--io", "--format", mode, "--fail-on", "output,skipped"]
+        assert main(args) == 1
+        out = capsys.readouterr().out
+        if mode == "text":
+            assert "Unverified output: route" in out and "Unverified output: helper" not in out
+        else:
+            assert json.loads(out)["gate"]["unverified_io"] == {
+                "output": {"count": 1, "nodes": ["route"]}
+            }
+        if mode != "json":
+            assert "private-" not in out
+
+
+def test_otlp_fine_decimal_is_not_silently_rounded_before_input_alignment(tmp_path):
+    from tracediff.report import gate
+
+    billing = lookup(1, 0.1, 12, key="bill")
+    candidate = lookup(2, 0.1, 12, key="bill")
+    candidate["attributes"][0]["value"]["stringValue"] = "0.10000000000000001"
+    left, right = otel_pair(tmp_path, [billing], [candidate])
+    assert right["nodes"][0]["capture_gaps"] == {"input": [""]}
+    assert gate(compare(left, right), "input,output,skipped")["skipped"] == ["input"]
+
+
+def test_otel_ci_shortcut_does_not_need_format_or_start_a_server(tmp_path, capsys, monkeypatch):
+    from tracediff import server
+
+    monkeypatch.setattr(server, "serve", lambda **kw: pytest.fail("CI must not start a server"))
+    original = Path(__file__).resolve().parents[2] / "examples" / "otel" / "before.json"
+    data = json.loads(original.read_text())
+    route = data["resourceSpans"][0]["scopeSpans"][0]["spans"][1]
+    route["attributes"] = [x for x in route["attributes"] if x["key"] != "tracediff.output"]
+    target = write(tmp_path / "after.json", data)
+    strict = ["--io", "--fail-on", "output,skipped"]
+    assert main(["otel", str(original), str(original), *strict]) == 0
+    assert "Gate: PASS" in capsys.readouterr().out
+    cmd = ["otel", str(original), str(target), *strict]
+    assert main(cmd) == 1
+    out = capsys.readouterr().out
+    assert "Unverified output: route" in out and "SKIPPED · output" in out
+    assert "Gate: FAILED" in out and "distance_m" not in out
+    assert main([*cmd, "--format", "web"]) == 2
+    assert "INVALID_FORMAT" in capsys.readouterr().err
+    assert main(["otel", str(original), str(target), "--max-total-ms", "0"]) == 1
+    assert "max_total_ms" in capsys.readouterr().out

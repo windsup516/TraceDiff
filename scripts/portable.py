@@ -33,7 +33,7 @@ def build(directory):
         archive.writestr(entry, data, compress_type=ZIP_DEFLATED, compresslevel=9)
 
     with ZipFile(path, "w") as archive:
-        put("__main__.py", b"from tracediff.cli import main\nraise SystemExit(main())\n")
+        put("__main__.py", b"from tracediff.__main__ import main\nraise SystemExit(main())\n")
         put("LICENSE", (ROOT / "LICENSE").read_bytes())
         for file in sorted(PKG.rglob("*")):
             if not file.is_file() or file.is_symlink() or file.name.startswith("."):

@@ -61,6 +61,10 @@ export const displayName = (n: Item, t: T) => {
 export function measurementLabel(meta: Meta, t: T) {
   const m = meta.measurement
   if (!m) return t('缺少环境记录', 'environment unknown')
+  if (m.collector.startsWith('exec'))
+    return [m.collector, m.collector === 'exec-steps' && m.io ? '+ I/O' : '', m.platform, m.machine]
+      .filter(Boolean)
+      .join(' ')
   const method =
     m.collector === 'sdk'
       ? 'SDK'
@@ -106,6 +110,10 @@ export function reason(s: string, t: T) {
       '运行环境不同，耗时不可比。请统一 Python 版本、平台和架构后重跑。',
       'Runtimes differ. Timing checks skipped. Match the Python version, platform and architecture.',
     ),
+    SOURCE_ALIGNMENT_LIMIT: t(
+      '大段重复代码无法精确对齐，仅列出候选范围，不判断其中的漏测行。',
+      'Large ambiguous edit: showing the candidate range without inferring missed lines.',
+    ),
     SOURCE_INDEX_MISMATCH: t(
       '源码索引格式不同，跳过代码改动和行命中判定。请用同一版本重新采集。',
       'Source index formats differ. Code and line checks skipped. Recapture both runs with one version.',
@@ -124,7 +132,19 @@ export function reason(s: string, t: T) {
       'Capture was limited. Inspect node details.',
     ),
     TARGET_RUN_FAILED: t('目标运行失败。', 'Target run failed.'),
+    INVALID_STDOUT: t(
+      '标准输出不符合选定格式，未判定结果。',
+      'Stdout did not match the selected format.',
+    ),
+    STDOUT_TOO_LARGE: t(
+      '标准输出超过 64 KiB，未保留或判定结果。',
+      'Stdout exceeded 64 KiB. It was neither stored nor scored.',
+    ),
     METADATA_ONLY: t('未采集输入输出', 'I/O not captured'),
+    UNSAFE_NUMBER: t(
+      '数值精度无法保留，未参与判定。大整数或高精度小数请用字符串。',
+      'Numeric precision could be lost. Use strings for large integers and high-precision decimals.',
+    ),
     SAMPLED_IO: t('仅保留部分调用的输入输出', 'Only the first calls were sampled'),
     AMBIGUOUS_ALIGNMENT: t(
       '部分同名调用无法可靠对齐，仅按时间顺序展示，不判定其 I/O、耗时及相关连线变化。请提供稳定的 tracediff.node_id。',

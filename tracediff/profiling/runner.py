@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dis
 import inspect
-import runpy
 import sys
 import time
 import traceback
@@ -19,6 +18,7 @@ from ..sdk.serializer import Snapshot
 from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
+from .environment import script_environment
 from .hits import line_hits
 from .sources import SourceIndex, digest
 
@@ -173,10 +173,11 @@ class Profiler:
                     step.lines.setdefault(frame.f_lineno, [0, 0])[0] += 1
                 elif event == "exception":
                     state["closing"] = isinstance(arg[1], GeneratorExit)
-                    if not isinstance(
+                    # Control flow supersedes an earlier, handled exception too.
+                    control = isinstance(
                         arg[1], (StopIteration, StopAsyncIteration, GeneratorExit, SystemExit)
-                    ):
-                        state["exception"] = arg[1]
+                    )
+                    state["exception"] = None if control else arg[1]
                 elif event == "return":
                     self._leave(state, frame, arg, now)
         finally:
@@ -348,6 +349,7 @@ class Profiler:
         for k, step in self.stats.items():
             row = step.emit(writer.identity, incoming[k], self.with_io)
             if k == self.index.root_key:
+                row["source_format"] = "logical-v1"
                 row["source_index"] = [
                     self.index.symbols[name] for name in sorted(self.index.symbols)
                 ]
@@ -360,12 +362,12 @@ def case_id(args, index):
     )
 
 
-def execute(args):
+def execute(args, *, startup=None):
     with line_hits() if args.hits else nullcontext() as observe:
-        return _execute(args, observe)
+        return _execute(args, observe, startup)
 
 
-def _execute(args, observe):
+def _execute(args, observe, startup):
     index = SourceIndex(args.script, args.root, args.source)
     stamp = index.stamp()
     case = case_id(args, index)
@@ -384,45 +386,43 @@ def _execute(args, observe):
     if limit != DEFAULT_IO_LIMIT:
         writer.measurement["io_limit"] = limit
     observer = Profiler(index, args.io, args.lines, observe, limit)
-    writer.start()
-    old = (sys.argv, sys.path, sys.gettrace(), sys.pycache_prefix, sys.dont_write_bytecode)
+    writer.preflight()
+    old_trace = sys.gettrace()
     result = 0
     try:
-        sys.argv = [str(index.entry), *args.arguments]
-        sys.path = [str(index.entry.parent), str(index.root), *sys.path]
-        # Prevent Python's same-size, same-second .pyc cache from hiding a fresh edit.
-        sys.dont_write_bytecode = True
-        sys.pycache_prefix = str(directory / (".bytecode-" + writer.run_id))
-        observer.start = time.perf_counter_ns()
-        sys.settrace(observer)
+        prefix = directory / (".bytecode-" + writer.run_id)
         try:
-            runpy.run_path(str(index.entry), run_name="__main__")
+            with script_environment(index, args, prefix, startup) as (code, namespace):
+                observer.start = time.perf_counter_ns()
+                sys.settrace(observer)
+                try:
+                    exec(code, namespace)
+                finally:
+                    sys.settrace(old_trace)
+                    elapsed = _ms(time.perf_counter_ns() - observer.start)
         except SystemExit as exc:
             result = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
-            if isinstance(exc.code, str):
+            if exc.code is not None and not isinstance(exc.code, int):
                 print(exc.code, file=sys.stderr)
         except BaseException as exc:
+            if not observer.start:
+                raise
             result = 130 if isinstance(exc, KeyboardInterrupt) else 1
-            sys.settrace(None)
             for frame, _ in traceback.walk_tb(exc.__traceback__):
                 key = observer._key(frame.f_code)
                 if key in observer.stats:
                     observer.failed(observer.stats[key], exc)
             traceback.print_exc()
-        finally:
-            sys.settrace(old[2])
-            elapsed = _ms(time.perf_counter_ns() - observer.start)
         if not observer.stats:
             raise TraceError("NO_FRAMES", "No script frames recorded")
         if index.stamp() != stamp:
             raise TraceError("SOURCE_CHANGED", "Source changed during execution. Run again.")
+        writer.start()
         observer.record(writer)
         writer.finish("error" if result else "ok", duration_ms=elapsed)
     except BaseException:
         writer.abort()
         raise
-    finally:
-        sys.argv, sys.path, _, sys.pycache_prefix, sys.dont_write_bytecode = old
     current = load_run(writer.path)
     report_execution(current, catalog, prior, writer.path)
     return result

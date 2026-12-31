@@ -4,6 +4,10 @@
 flowchart TD
     X["Trusted Python script"] --> Y["Fingerprint and profile"]
     Y --> W
+    Q["Local command"] --> Z["Direct child process · elapsed time + exit code"]
+    Z --> W
+    Z --> K["Optional stdout or explicit step events"]
+    K --> W
     O["Two OTLP/JSON exports"] --> D
     S["SDK / optional ASGI wrapper"] --> T["Context-local run + parent"]
     T --> W["Snapshot and append to private temporary file"]
@@ -27,6 +31,14 @@ Each line follows [schema.json](schema.json), a JSON Schema 2020-12 definition f
 
 Runtime checks also enforce graph invariants and numeric bounds. A single run may have multiple roots. Parent and additional dependencies form an unordered, unique set of direct predecessors. Node names are labels; a changed ID is not matched by name, position or value. Never assume that a skipped node was deleted from source code. The OTLP adapter is the exception for provisional importer-generated IDs; it resolves repeated spans before ordinary node comparison. Hand-authored SDK IDs never participate in heuristic matching.
 
+## Command adapter
+
+`exec` passes an argument vector to a native child process. The parent measures wall time and emits a single `process` root with `process.exit_code` and `process.stdout` (null, text or json). Default collection leaves all three standard descriptors inherited. Opt-in stdout collection forwards bytes and keeps at most 64 KiB plus one overflow byte. Invalid or incomplete values cannot establish equality. No paired process can establish equal inputs: stdin, files and environment are not observed.
+
+Instead of capturing stdout, `exec-steps` accepts application events in a private temporary file. This is an opt-in contract, not function discovery. Step times use a common application origin. Their parent and dependency IDs describe logical structure, not a promise of interval containment. Records are validated against the process duration and the same DAG rules as SDK spans. A process without requested stdout is not a step result. The child runtime is not identified by the Python launcher, so compatible command measurements remain `unverified`. See the [step contract](guide.md#exec).
+
+`run` and `exec` preflight the destination without creating the trace directory or a pending trace in the input tree. Publishing starts after execution; SDK spans still stream to a temporary file. The external JSON adapters check safe integer range and compare the original decimal token with the shortest round-trip spelling of the float. Unsafe values invalidate whole JSON stdout or produce a field-specific `capture_gaps` entry for steps and spans. Explicit JSON null remains distinct. This check does not reinterpret existing SDK traces.
+
 ## Python edit loop
 
 ```mermaid
@@ -46,6 +58,10 @@ A static pass resolves imports under the project root and names functions by rel
 
 The ordered token stream of an enclosing scope includes declaration headers, defaults and decorators. Only a function's suite belongs to its call frame. A class owns its class body and method declarations. A one-line `def` may therefore contribute two distinct fingerprints on one physical line. Moving a declaration across an assignment changes the enclosing hash without renaming the function. A pure reordering reports all changed slots; it does not infer which statement the developer dragged.
 
+An explicit line join outside brackets does not emit a token. When adjacent meaningful tokens cross physical lines without a logical newline, mark the preceding line fingerprint. This distinguishes a joined expression from two statements without hashing comments, a final newline or a redundant backslash inside parentheses. New entry nodes mark this convention with `source_format: "logical-v1"`. A mixed-format comparison automatically suppresses source verdicts.
+
+The CLI records startup imports before loading the analyzer. A script-style `__main__` and scoped module cache give visible project-local modules precedence over names preloaded by the analyzer, not over built-ins or interpreter startup modules. The CLI releases affected pure-Python standard-library consumers of shadowed imports, including direct function bindings. It removes the launcher path and respects safe-path / isolated mode. Import discovery and cache scoping use the same effective project and `PYTHONPATH` directories; the source manifest never indexes outside the project. The previous module entries and import path are restored even on error. A script inspecting the whole module cache can still detect profiling. Use `exec` when the interpreter startup state is part of the result. Normal control-flow exits supersede a previously handled exception in the frame; the run exit code remains independent.
+
 The runner aggregates active frames under one node per symbol. Re-entering a suspended coroutine is not a new invocation. Synchronous blocking counts as active time. The profiler subtracts measured callback time, but event dispatch and altered execution overhead remain. A node's billed inclusive time counts only its outermost recursion depth. Caller counts retain recursive back edges even when drawing them would violate the DAG. Ordering into a DAG is for visualization, not a full event log.
 
 | JSONL extension | Interpretation |
@@ -63,7 +79,7 @@ The runner aggregates active frames under one node per symbol. Re-entering a sus
 | `callers`, `io_count` | Direct caller ID → count; number of argument/return pairs kept. One pair is unwrapped, multiple pairs form arrays. A comparison with multiple samples wraps a single sample on the other side. |
 | `source_index` | On the entry node: symbols, including cold functions. Each symbol has `lines` of `[number, fingerprint, optional text]`. No text unless requested. |
 
-When both indexes use the same format, the engine compares per-symbol fingerprints. Old indexes remain readable; comparing an old index with a scoped one raises `SOURCE_INDEX_MISMATCH` and skips `code` and `uncovered`. Recapture both sides before checking code changes. Independent runtime evidence can still be compared.
+When both indexes use the same format, the engine compares per-symbol fingerprints. Old indexes remain readable; different scope or line-join conventions trigger `SOURCE_INDEX_MISMATCH` and skip `code` and `uncovered`. Recapture both sides before checking code changes. Independent runtime evidence can still be compared.
 
 `code_changes` is separate from the executed node union: a cold edit cannot invent a duration. `bindings_before/after` mark declaration activity. A null `hit_after` means no line measurements; an empty array means no matching event. `unknown_after` lists changed lines with no independent observation point. The `uncovered` rule ignores deleted symbols and unknown lines. It fails when the target scope was not seen or an observable edited target line was missed. With incomplete evidence and no proven miss, the rule is skipped. This is not branch coverage.
 
@@ -91,6 +107,17 @@ One stable ID, matched case, equivalent recorded inputs and successful outputs u
 
 | Base → target | Expected result |
 |---|---|
+| Local `json.py` shadows an analyzer dependency | script prints the same value as native Python; the local function is traced |
+| Isolated Python zipapp with a local `json.py` | no launcher or script directory inserted; native module and search path preserved |
+| Numeric step field `1e-401` beside `1.25` | first field unverified, second still comparable; no false equality with zero |
+| Scoped pre-join fingerprints versus `logical-v1` | source warning and skipped rules, no invented edits or misses |
+| Remove explicit join after `return 10` before `+ 5` | 15 → 10, changed revision, `code` fails |
+| Duplicate lines in the reference reorder fixture | both engines report target lines 3, 4 hit; no fabricated miss at line 6 |
+| Handled `ValueError` followed by `SystemExit(0)` | successful run and node, no stale error |
+| Complete OTLP results except one missing target output | keep its input, skip `output` if no proven drift; `output,skipped` exits 1 |
+| Same label for both trend cohorts | `SAME_VERSION`; CLI exits 2, HTTP returns 400, offline rejects |
+| Successful process with unusable requested stdout | forward bytes, exclude unverified output, strict gate exits 1 |
+| Stable step IDs across Node.js and Go; fee 0 → 600 | two output drifts, same-input lead at `shipping`, upstream lead at `invoice` |
 | Move `def price(r=rate)` across `rate=6` | stable function ID, different revision and enclosing fingerprint; `code` fails |
 | Change a default or decorator on an executed definition | hit in the enclosing scope, no implied function-body execution |
 | Change `Config.price` in an executed class | hit in class scope; no implicit business return |
@@ -142,7 +169,9 @@ See [execution scopes](../tests/integration/test_execution_scopes.py), [capture 
 
 ## Runtime boundaries
 
-The engine accepts plain `{"nodes":[...],"meta":{...}}` objects. `compare` never changes them. Treat returned nested records as read-only. Human CI summaries omit payloads. The ASGI integration is optional and imports no framework. The loopback dashboard consumes the Python engine output. The downloadable HTML uses a separate browser comparator, bundled UI assets, and no API calls. Tests compare complete reports on the three public demo pairs. Text or token matching in ambiguous long repeated sequences can differ between runtimes; Python is the reference for CI. The gateway demo adds synthetic historical samples in memory; the electricity demo ships two measured executions with fixed display metadata.
+The engine accepts plain `{"nodes":[...],"meta":{...}}` objects. `compare` never changes them. Treat returned nested records as read-only. Human CI summaries omit payloads. The ASGI integration is optional and imports no framework. The loopback dashboard consumes the Python engine output. The downloadable HTML uses a separate browser comparator, bundled UI assets, and no API calls. The gateway demo adds synthetic historical samples in memory; the electricity demo ships two measured executions with fixed display metadata.
+
+Python and [the offline matcher](../frontend/src/sequence.ts) choose the longest contiguous equal block, breaking ties by the earliest base start then earliest target start, without an automatic frequent-line filter. Text preserves line terminators. Above 1,000,000 line pairs, text uses a single enclosing replacement. Source trims exact common ends only when over budget. A remaining oversized source window that shares tokens gets `alignment_limited`; a called scope has unknown line hits there. An edit is still a code change, not a reason to invent a coverage failure. Pure permutations use displaced slots before the size rule. [Differential tests](../frontend/tests/sequence.spec.ts) compare both implementations.
 
 ## 中文要点
 

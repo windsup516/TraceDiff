@@ -17,7 +17,7 @@ from .suite import DEFAULT_SUITE_GATE, format_suite, suite
 
 def parser():
     root = argparse.ArgumentParser(
-        prog="tracediff", description="Compare code, outputs and step timings of two local runs"
+        prog="tracediff", description="Compare programs, outputs and step timings of two local runs"
     )
     root.add_argument("--version", action="version", version=__version__)
     subs = root.add_subparsers(dest="cmd", required=True)
@@ -60,7 +60,10 @@ def parser():
             + ([] if cmd == "list" else ["markdown"])
             + (["web"] if cmd == "otel" else [])
             + (["impact"] if cmd in {"otel", "diff"} else []),
-            default="web" if cmd == "otel" else "text",
+            default=None if cmd == "otel" else "text",
+            help="Default: web for interactive OTLP, text for CI rules"
+            if cmd == "otel"
+            else "Default: text",
         )
         if cmd == "list":
             continue
@@ -104,6 +107,35 @@ def parser():
                 default=[],
                 help="Repeatable /input/... or /output/... pointer",
             )
+    p = subs.add_parser(
+        "exec",
+        help="Time any local command; optionally compare stdout or named steps",
+        description="Run a command directly, without a shell. Put TraceDiff options before --.",
+        epilog=(
+            "Example: tracediff exec --case bill --label v1 --stdout json -- node bill.js. "
+            "Run again after editing, then launch TraceDiff without arguments to see both runs."
+        ),
+    )
+    p.add_argument("--dir", help="Trace directory")
+    p.add_argument("--case", help="Stable case ID; defaults to a command fingerprint")
+    p.add_argument("--label", help="Version label; defaults to a unique run label")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--stdout",
+        choices=["text", "json"],
+        help="Forward stdout and record up to 64 KiB of complete UTF-8 output",
+    )
+    mode.add_argument(
+        "--steps",
+        action="store_true",
+        help="Read named events from the private TRACEDIFF_STEPS file",
+    )
+    p.add_argument(
+        "--io",
+        action="store_true",
+        help="With --steps, capture explicit step input and output fields",
+    )
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- PROGRAM [ARG ...]")
     for cmd, help_text in (
         ("run", "Run a Python calculation and compare with the previous run"),
         ("watch", "Rerun a trusted, repeatable Python script on save and update the dashboard"),
@@ -151,7 +183,7 @@ def parser():
     return root
 
 
-def _run(args):
+def _run(args, startup):
     if (
         args.cmd in ("run", "watch")
         and args.io_limit is not None
@@ -168,10 +200,14 @@ def _run(args):
             open_browser=not args.no_open,
         )
         return 0
+    if args.cmd == "exec":
+        from .command import execute
+
+        return execute(args)
     if args.cmd == "run":
         from .profiling.runner import execute
 
-        return execute(args)
+        return execute(args, startup=startup)
     if args.cmd == "watch":
         from .profiling.watch import watch
 
@@ -188,14 +224,18 @@ def _run(args):
             read_otel(args.base, "base", args.case, with_io=args.io),
             read_otel(args.target, "target", args.case, with_io=args.io),
         )
+        rules = (
+            args.fail_on
+            or args.max_total_ms is not None
+            or args.ignore
+            or args.threshold != 20
+            or args.min_delta_ms
+        )
+        # A policy command should finish with an exit code, never open a server.
+        if args.format is None:
+            args.format = "text" if rules else "web"
         if args.format == "web":
-            if (
-                args.fail_on
-                or args.max_total_ms is not None
-                or args.ignore
-                or args.threshold != 20
-                or args.min_delta_ms
-            ):
+            if rules:
                 raise TraceError(
                     "INVALID_FORMAT",
                     "Use --format text, json, impact or markdown for CLI rules. The dashboard has its own controls.",
@@ -271,7 +311,7 @@ def _run(args):
     return int(bool(result["gate"]["failed"]))
 
 
-def main(argv=None):
+def main(argv=None, *, startup=None):
     # A double-click or a bare command should open a useful dashboard, not a usage error.
     if argv is None:
         argv = sys.argv[1:]
@@ -279,7 +319,7 @@ def main(argv=None):
         if not argv:
             catalog = Catalog()
             argv = ["serve" if catalog.rows or catalog.issues else "demo", "--port", "0"]
-        return _run(parser().parse_args(argv))
+        return _run(parser().parse_args(argv), startup)
     except TraceError as exc:
         print(f"{exc.code}: {exc}", file=sys.stderr)
     except OSError as exc:

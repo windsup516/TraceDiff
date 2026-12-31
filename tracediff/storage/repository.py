@@ -131,7 +131,7 @@ class Catalog:
                     **{
                         k: v
                         for k, v in n.items()
-                        if k not in ("source_index", "profile", "capture_gaps")
+                        if k not in ("source_index", "source_format", "profile", "capture_gaps")
                     },
                     "input": None,
                     "output": None,

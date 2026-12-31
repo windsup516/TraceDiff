@@ -366,12 +366,17 @@ export function Trends({ diff, demo }: { diff: Report; demo: boolean }) {
           )}
           <p className="trend-note">
             {demo
-              ? a.case_id === 'electricity'
+              ? a.case_id === 'exact-limit'
                 ? t(
-                    '内置电费计算实测样例，每版仅运行一次。',
-                    'One example measurement per billing revision. ',
+                    '内置跨语言订单实测，每种实现仅运行一次。',
+                    'One recorded checkout per implementation. ',
                   )
-                : t('以下为内置模拟样本。', 'These are synthetic samples. ')
+                : a.case_id === 'electricity'
+                  ? t(
+                      '内置电费计算实测样例，每版仅运行一次。',
+                      'One example measurement per billing revision. ',
+                    )
+                  : t('以下为内置模拟样本。', 'These are synthetic samples. ')
               : ''}
             {t(
               '按版本和场景选择最近的运行，独立于具体运行 ID。节点只统计实际执行次数。',

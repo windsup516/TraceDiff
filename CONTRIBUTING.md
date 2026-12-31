@@ -40,7 +40,7 @@ Tests start a separate loopback dashboard. Set `TRACEDIFF_E2E_PORT` if needed or
 # From the repository root
 python3 -m build
 python3 scripts/portable.py
-python3 dist/TraceDiff-0.3.0.pyz demo --no-open
+python3 dist/TraceDiff-0.4.0.pyz demo --no-open
 ```
 
 `npm run standalone` writes `dist/TraceDiff.html` (from the repository root). Run this before browser tests. The downloaded HTML has a separate in-browser comparator; keep public report structures and thresholds in sync with Python and test both code paths. CI deploys only the resulting HTML, never a trace folder. The Pages step is limited to the upstream repository's main branch.
@@ -49,11 +49,15 @@ The portable file serves the bundled dashboard without writing assets to disk. T
 
 ### Public demo data
 
+`python3 -m scripts.steps_example` rebuilds and records the two public checkout implementations into `tracediff/demo/compute/cart-*.jsonl`. Only regeneration needs Node.js and Go. It compares native and recorded stdout, verifies the fee regression and pins IDs, labels and dates. Rebuild the standalone viewer if you deliberately regenerate the pair.
+
 `python3 -m scripts.compute_example` regenerates both electricity traces in place, executing the public entry in a temporary directory. It stores code snippets and sample arguments. Timings will vary by system. Run it only when intentionally refreshing the bundled example, then check the diff, screenshot labels and documented metrics. The OTLP documents in `examples/otel/` are synthetic.
 
 ## Review checklist
 
 - Caller return values, exceptions and task-local context remain intact.
+- For profiler changes compare the target with native execution, including local module names. For `exec` verify stdout bytes, exit status, default privacy and a strict missing-evidence gate. See [cross-language checks](docs/verification.md).
+- Keep repeated-line tie breaks and limits in sync. Run `frontend/tests/sequence.spec.ts` and compare real Python traces in the standalone viewer after changing either comparator.
 - Node IDs, graph edges, status precedence and sorting are deterministic.
 - IO values are not included in human-readable CI reports.
 - Changes work with both languages, both themes and keyboard navigation.

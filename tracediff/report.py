@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from .engine import TraceError
+from .engine.io_diff import expects_field
 from .engine.source_diff import uncovered
 from .engine.validation import check_ms
 
@@ -13,6 +14,7 @@ def gate(result, fail_on="", max_total_ms=None):
     requested = {v.strip() for v in fail_on.split(",") if v.strip()}
     incomparable = result["timing_check"]["status"] == "incomparable"
     skipped = set()
+    unverified = {}
     if "summary" in result:
         relative = {"latency", "total"}
         s = result["summary"]
@@ -26,9 +28,19 @@ def gate(result, fail_on="", max_total_ms=None):
         # A complete helper cannot vouch for an incomplete business value.
         # Modules / classes have no business return and contribute neither.
         for field, flag in (("input", "comparable"), ("output", "output_comparable")):
-            if not any(n["io_diff"][flag] for n in paired) or any(
-                n["io_diff"][field + "_incomplete"] for n in paired
-            ):
+            if field not in requested:
+                continue
+            gaps = [
+                n["node_id"]
+                for n in result["nodes"]
+                if n["base"]
+                and n["target"]
+                and not n["io_diff"][flag]
+                and (expects_field(n["base"], field) or expects_field(n["target"], field))
+            ]
+            if gaps:
+                unverified[field] = {"count": len(gaps), "nodes": gaps[:40]}
+            if gaps or s["ambiguous"] or not any(n["io_diff"][flag] for n in paired):
                 skipped.add(field)
         if "SOURCE_INDEX_MISMATCH" in result["warnings"] or not all(
             any(n[side] and n[side].get("source_index") for n in result["nodes"])
@@ -89,13 +101,27 @@ def gate(result, fail_on="", max_total_ms=None):
         "enabled": sorted(requested),
         "max_total_ms": max_total_ms,
         "skipped": sorted(skipped),
+        **({"unverified_io": unverified} if unverified else {}),
     }
+
+
+def io_hints(policy):
+    """Show the action point without leaking a field path or captured value."""
+    for field, missing in policy.get("unverified_io", {}).items():
+        names = ", ".join(_safe(n) for n in missing["nodes"][:5])
+        extra = missing["count"] - 5
+        yield f"Unverified {field}: {names}" + (f" (+{extra} more)" if extra > 0 else "")
 
 
 def timing_notice(result):
     check = result["timing_check"]
     if check["status"] == "unverified":
-        return "Timing environment unverified: runtime metadata not recorded on either side."
+        if any(
+            result.get(k, {}).get("measurement", {}).get("collector", "").startswith("exec")
+            for k in ("base_run", "target_run")
+        ):
+            return "Timing environment unverified: command time includes startup; the child runtime is not recorded."
+        return "Timing environment unverified: target runtime metadata not available."
     if check["status"] != "incomparable":
         return ""
     fields = ", ".join(check["differences"]) or "incomplete measurement metadata"
@@ -261,6 +287,7 @@ def report(result, markdown=False):
         text.append("Warnings: " + ", ".join(result["warnings"]))
     text.append(_table(cols, rows, markdown))
     policy = result["gate"]
+    text.extend(io_hints(policy))
     if policy["enabled"] or policy["max_total_ms"] is not None:
         status = "FAILED · " + ", ".join(policy["failed"]) if policy["failed"] else "PASS"
         if policy["skipped"]:

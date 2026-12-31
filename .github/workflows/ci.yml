@@ -45,6 +45,18 @@ jobs:
       - run: npm run standalone
       - run: npx playwright install --with-deps chromium
       - run: npm test
+      - name: Check a real cross-language regression and its correction
+        working-directory: .
+        run: |
+          go build -o "$RUNNER_TEMP/bill" examples/steps/checkout.go
+          python -m tracediff exec --case cart --label before --steps --io -- node examples/steps/checkout.mjs baseline
+          python -m tracediff exec --case cart --label after --steps --io -- "$RUNNER_TEMP/bill" candidate
+          status=0
+          python -m tracediff suite before after --fail-on missing,error,output,skipped --format json > "$RUNNER_TEMP/cart.json" || status=$?
+          test "$status" -eq 1
+          python -c 'import json,sys; d=json.load(open(sys.argv[1]))["cases"][0]; assert d["failed"] == ["output"] and d["diagnostics"]["same_input_drift"] == ["shipping"]' "$RUNNER_TEMP/cart.json"
+          python -m tracediff exec --case cart --label fixed --steps --io -- "$RUNNER_TEMP/bill" baseline
+          python -m tracediff suite before fixed --fail-on missing,error,output,skipped
       - name: Prepare the standalone viewer only
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
         run: |
@@ -72,6 +84,8 @@ jobs:
           cd "$RUNNER_TEMP"
           tracediff diff demo-v1 demo-v2 --demo
           tracediff diff energy-v1 energy-v2 --demo
+          tracediff diff cart-node cart-go --demo
+          tracediff exec --stdout json -- python -c 'print(42)'
           python "$GITHUB_WORKSPACE"/dist/TraceDiff-*.pyz diff energy-v1 energy-v2 --demo
   pages:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'

@@ -5,7 +5,7 @@ from __future__ import annotations
 from .engine import TraceError, compare
 from .engine.io_diff import ignore_paths
 from .engine.validation import check_ms, check_thresholds
-from .report import _safe, _table, gate
+from .report import _safe, _table, gate, io_hints
 
 DEFAULT_SUITE_GATE = "missing,error,output,warning"
 
@@ -86,6 +86,8 @@ def suite(
             )
             policy = gate(result, paired_rules, max_total_ms)
             failed = policy["failed"]
+            if "unverified_io" in policy:
+                row["unverified_io"] = policy["unverified_io"]
             skipped_all = (
                 policy["skipped"] == policy["enabled"]
                 and bool(policy["skipped"])
@@ -146,6 +148,7 @@ def format_suite(result, markdown=False):
                 _safe(case["case_id"]) + ": skipped checks · " + ", ".join(case["skipped"])
             )
         diag = case.get("diagnostics", {})
+        notes.extend(_safe(case["case_id"]) + ": " + hint for hint in io_hints(case))
         leads = diag.get("errors") or diag.get("same_input_drift") or []
         if not leads and diag.get("slowest_regression"):
             leads = [diag["slowest_regression"]]

@@ -9,7 +9,7 @@ from decimal import Decimal
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
-from .measurement import MAX_IO_LIMIT, MODE, RUNTIME
+from .measurement import COMMANDS, MAX_IO_LIMIT, MODE, PROFILERS, RUNTIME
 
 MAX_NODES = 5000
 MAX_DEPTH = 64
@@ -106,10 +106,12 @@ def validate_meta(meta: dict) -> None:
                     type(stamp["io_limit"]) is not int
                     or not 1 <= stamp["io_limit"] <= MAX_IO_LIMIT
                     or not stamp["io"]
-                    or stamp["collector"] == "sdk"
+                    or stamp["collector"] not in PROFILERS
                 )
             )
-            or stamp["collector"] not in ("settrace", "sdk", "settrace+monitoring")
+            or stamp["collector"] not in (*PROFILERS, "sdk", *COMMANDS)
+            or (stamp["collector"] == "exec" and stamp["io"])
+            or (stamp["collector"] in ("exec-text", "exec-json") and not stamp["io"])
             or type(stamp["lines"]) is not bool
             or type(stamp["io"]) is not bool
             or (stamp["lines"] and stamp["collector"] != "settrace")
@@ -196,6 +198,8 @@ def _profile(n):
             )
         ):
             raise TraceError("INVALID_PROFILE")
+    if "source_format" in n and (n["source_format"] != "logical-v1" or "source_index" not in n):
+        raise TraceError("INVALID_SOURCE")
     if "source_index" in n:
         if not isinstance(n["source_index"], list):
             raise TraceError("INVALID_SOURCE")
@@ -272,6 +276,23 @@ def validate_node(n: dict) -> None:
     check_ms(n.get("latency_ms"))
     if type(n.get("start_us")) is not int or not 0 <= n["start_us"] <= 10**18:
         raise TraceError("INVALID_START")
+    if "process" in n:
+        p = n["process"]
+        if (
+            not isinstance(p, dict)
+            or p.keys() != {"exit_code", "stdout"}
+            or type(p["exit_code"]) is not int
+            or not -(2**31) <= p["exit_code"] < 2**32
+            or (p["exit_code"] == 0) != (n["status"] == "ok")
+            or p["stdout"] not in (None, "text", "json")
+            or n["node_id"] != "process"
+            or n["start_us"] != 0
+            or n["parent_id"] is not None
+            or n.get("depends_on")
+            or n["input"] is not None
+            or (p["stdout"] is None and n["output"] is not None)
+        ):
+            raise TraceError("INVALID_PROCESS")
     if "otel_key" in n and not _label(n["otel_key"]):
         raise TraceError("INVALID_NODE_ID")
     notes = n.get("capture_warnings", [])
@@ -337,6 +358,26 @@ def validate_run(run: dict) -> dict[str, dict]:
         if n["node_id"] in index:
             raise TraceError("DUPLICATE_NODE_ID")
         index[n["node_id"]] = n
+    collector = meta.get("measurement", {}).get("collector")
+    process = index.get("process", {}).get("process")
+    if collector in COMMANDS or process is not None:
+        mode = {"exec-text": "text", "exec-json": "json"}.get(collector)
+        if (
+            collector not in COMMANDS
+            or not process
+            or process["stdout"] != mode
+            or index["process"]["status"] != meta["status"]
+            or index["process"]["latency_ms"] != meta["duration_ms"]
+            or (collector == "exec-steps" and len(index) == 1 and meta["status"] == "ok")
+            or any(
+                n["parent_id"] is None
+                or n["start_us"] + round(n["latency_ms"] * 1000) > round(meta["duration_ms"] * 1000)
+                for key, n in index.items()
+                if key != "process"
+            )
+            or (collector != "exec-steps" and len(index) != 1)
+        ):
+            raise TraceError("INVALID_PROCESS")
     graph = {k: parents(v) for k, v in index.items()}
     if any(parent not in index for pred in graph.values() for parent in pred):
         raise TraceError("MISSING_PARENT")

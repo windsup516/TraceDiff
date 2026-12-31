@@ -42,6 +42,35 @@ python3 -m pytest -q tests/integration/test_execution_scopes.py tests/sdk/test_c
 | 同时修改未截断的金额 | 仅金额产生输出变化，`output` 失败优先于跳过 |
 | 生成器只修改 `yield` 值 | 不声称采到了产出；`output` 跳过，`output,skipped` 退出 1；正常函数返回 `None` 可比 |
 
+## Execution fidelity and command adapters / 跨运行时复测
+
+```bash
+python3 -m pytest -q tests/integration/test_execution_fidelity.py tests/integration/test_command.py tests/integration/test_otel.py tests/integration/test_cli_api.py
+python3 -m tracediff trends v1 v1 --demo --case chat-normal --fail-on regression,insufficient,skipped
+# Expected SAME_VERSION, exit 2, never a stable verdict.
+```
+
+The Python tests compare native and profiled imports, including an adjacent `json.py`, a `PYTHONPATH=src` layout and isolated Python. They distinguish explicit line joins from cosmetic changes and verify error and missing-output policies. The frontend suite checks the actual duplicate-line traces against Python and uses seeded text and fingerprint sequences to compare ranges and tie breaking. See the [acceptance table](architecture.md#comparison-acceptance-matrix).
+
+For a native child test, run each implementation normally first, then through `exec`. The same program with the same inputs must have identical stdout. Keep build and measurement separate:
+
+```bash
+node examples/steps/checkout.mjs baseline
+go build -o bill examples/steps/checkout.go
+./bill candidate
+python3 -m tracediff exec --dir .tracediff/polyglot --case cart --label before --steps --io -- node examples/steps/checkout.mjs baseline
+python3 -m tracediff exec --dir .tracediff/polyglot --case cart --label after --steps --io -- ./bill candidate
+python3 -m tracediff suite before after --dir .tracediff/polyglot --fail-on missing,error,output,skipped
+# Expected exit 1: 10000 → 10600 cents, shipping changed first.
+python3 -m tracediff exec --dir .tracediff/polyglot --case cart --label fixed --steps --io -- ./bill baseline
+python3 -m tracediff suite before fixed --dir .tracediff/polyglot --fail-on missing,error,output,skipped
+# Expected exit 0. Timings may differ across programs.
+```
+
+Open `python3 -m tracediff serve --dir .tracediff/polyglot --port 0` and select `before` and `after`. Confirm `shipping` has the same amount but different fee, `invoice` has changed input, and the process root contributes neither a sampled input nor a business return. Import those two JSONL files into the matching offline HTML and check the same evidence. For the Node-only variant see [the guide](guide.md#exec).
+
+Without either toolchain, open **DEMO → Cross-language checkout** or run `python3 -m tracediff diff cart-node cart-go --demo --fail-on output,skipped` (exit 1). These are measured example runs with pinned display metadata, not a speed benchmark. Very short steps can round to 0 µs. When checking [the schema](schema.json) with a JSON Schema library, parse **both** the schema and data with decimal precision (e.g. `json.loads(text, parse_float=Decimal)`). Binary floats can spuriously reject valid multiples of 0.001 ms.
+
 ## Engineering checks
 
 Install development tooling as in [CONTRIBUTING.md](../CONTRIBUTING.md). Python tests run on 3.10 through 3.14; CI uses Ubuntu and a minimum 85% Python statement coverage. The local release checks use macOS arm64. The tests cover status precedence, strict threshold edges, graph cycles and renames, JSON/text operations, capture boundaries, asynchronous isolation, script failures, same-second saves, recursive timings, repeated calls, multiple files, OTLP, API, suites, and portable builds.
@@ -54,7 +83,7 @@ npx playwright install chromium
 npm test
 ```
 
-The Chromium suite follows a real local import through two saves, pauses and resumes the view, browses a 1,500-node fixture, exercises a narrow viewport, inspects per-call timelines and checks exports. It compares complete JSON reports from both engines for the electricity, gateway and 429 pairs with no external resource requests from the standalone viewer. This is a contract check on specific fixtures, not a claim that every browser and input will behave identically.
+The Chromium suite follows a real local import through two saves, pauses and resumes the view, browses a 1,500-node fixture, exercises a narrow viewport, inspects per-call timelines and checks exports. It compares complete JSON reports from both engines for the electricity, checkout, gateway and 429 pairs with no external resource requests from the standalone viewer. This is a contract check on specific fixtures, not a claim that every browser and input will behave identically.
 
 <a id="profile-cost"></a>
 ## Profiler overhead and timing mismatch

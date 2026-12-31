@@ -10,6 +10,7 @@ import tokenize
 from pathlib import Path
 
 from ..engine import TraceError
+from .environment import import_roots
 
 
 def digest(value):
@@ -32,6 +33,7 @@ class SourceIndex:
                 "INVALID_SCRIPT", "Expected an existing .py file under the project root"
             )
         self.include_source = include_source
+        self.prepend, self.import_dirs = import_roots(self.entry, self.root)
         self.symbols = {}
         self.lookup = {}
         self.paths = set()
@@ -47,12 +49,12 @@ class SourceIndex:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imports = [a.name for a in node.names]
-                bases = [self.entry.parent, self.root]
+                bases = self.import_dirs
             elif isinstance(node, ast.ImportFrom):
                 base = path.parent
                 for _ in range(max(0, node.level - 1)):
                     base = base.parent
-                bases = [base] if node.level else [self.entry.parent, self.root]
+                bases = [base] if node.level else self.import_dirs
                 imports = [node.module or ""]
                 imports.extend(
                     ".".join(filter(None, [node.module, a.name]))
@@ -166,25 +168,31 @@ class SourceIndex:
 
         visit(tree, [], module)
         tokens = {}
-        depth = 0
+        depth = brackets = 0
+        previous = None
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
-            if tok.type == tokenize.INDENT:
+            if tok.type in (tokenize.NEWLINE, tokenize.NL, tokenize.COMMENT):
+                previous = None
+            elif tok.type == tokenize.INDENT:
                 depth += 1
             elif tok.type == tokenize.DEDENT:
                 depth -= 1
-            elif tok.type not in {
-                tokenize.COMMENT,
-                tokenize.NL,
-                tokenize.NEWLINE,
-                tokenize.ENDMARKER,
-            }:
+            elif tok.type != tokenize.ENDMARKER:
+                # tokenize discards a backslash joining two physical lines.
+                # Only mark the joined line: ordinary newlines (including EOF),
+                # comments and continuations inside brackets keep their hashes.
+                if previous and not brackets and previous[1] < tok.start[0]:
+                    tokens[previous].append([depth, tokenize.NEWLINE, "join"])
+                if tok.type == tokenize.OP:
+                    brackets += (tok.string in "([{") - (tok.string in ")]}")
                 # A multiline string may be edited without touching its first line.
                 for offset, part in enumerate(tok.string.split("\n")):
                     no = tok.start[0] + offset
                     owner = owners.get(no, module)
                     if no in inline and not offset and tok.start[1] < inline[no][0]:
                         owner = inline[no][1]
-                    tokens.setdefault((owner["id"], no), []).append([depth, tok.type, part])
+                    previous = (owner["id"], no)
+                    tokens.setdefault(previous, []).append([depth, tok.type, part])
         for (key, no), parts in tokens.items():
             symbol = self.symbols[key]
             line = [no, digest(parts)]

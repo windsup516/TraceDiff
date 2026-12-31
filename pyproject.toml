@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tracediff"
-version = "0.3.0"
-description = "Compare Python computations, backend calls and AI agents: code, I/O, topology and step timings."
+version = "0.4.0"
+description = "Compare local programs across languages: outputs, steps, timings and Python code changes."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -25,7 +25,7 @@ Demo = "https://windsup516.github.io/TraceDiff/"
 Issues = "https://github.com/windsup516/TraceDiff/issues"
 
 [project.scripts]
-tracediff = "tracediff.cli:main"
+tracediff = "tracediff.__main__:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "pytest-cov>=7", "coverage>=7.10.6", "ruff>=0.11", "build>=1"]

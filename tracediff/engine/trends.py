@@ -62,6 +62,7 @@ def trends(
     a, b = defaultdict(list), defaultdict(list)
     names = {}
     cases = set()
+    observed = set()
     for runs, out in ((base, a), (target, b)):
         versions = set()
         ids = set()
@@ -85,8 +86,13 @@ def trends(
             raise TraceError("MIXED_VERSION")
         if len(ids) != len(runs):
             raise TraceError("DUPLICATE_RUN_ID")
+        observed.update(ids)
     if len(cases) != 1:
         raise TraceError("CASE_MISMATCH")
+    if base[0]["meta"]["version"] == target[0]["meta"]["version"]:
+        raise TraceError("SAME_VERSION", "Select two different versions of the same case")
+    if len(observed) != len(base) + len(target):
+        raise TraceError("DUPLICATE_RUN_ID", "The two versions share a run ID")
     timing_check, warnings = check_timing([*base, *target])
     args = (threshold_pct, min_delta_ms, min_samples, timing_check["status"] != "incomparable")
     overall = _metric([r["meta"] for r in base], [r["meta"] for r in target], "duration_ms", *args)

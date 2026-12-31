@@ -66,8 +66,8 @@ function ChangedLines({ edit, item }: { edit: CodeEdit; item?: Item }) {
         const mark = k === 'before' ? '−' : '+'
         const profile = item?.[k === 'before' ? 'base' : 'target']?.profile
         const unknown = new Set(k === 'before' ? edit.unknown_before : edit.unknown_after)
-        const measured = profile?.line_metrics || []
-        const hits = profile?.hit_lines ? new Set(profile.hit_lines) : null
+        const measured = edit.alignment_limited ? [] : profile?.line_metrics || []
+        const hits = !edit.alignment_limited && profile?.hit_lines ? new Set(profile.hit_lines) : null
         const byLine = new Map(measured.map((row) => [row[0], row]))
         return (
           <div key={k} className={'change-' + k}>

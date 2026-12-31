@@ -2,7 +2,65 @@
 
 Python 3.10+ · No mandatory runtime dependencies · JSONL schema v1
 
-[自动分析](#profile) · [跨语言](#otel) · [SDK](#sdk) · [ASGI](#asgi) · [命令与 CI](#cli) · [数据格式](schema.json)
+[运行任意命令](#exec) · [Python 自动分析](#profile) · [OTLP 导入](#otel) · [SDK](#sdk) · [ASGI](#asgi) · [命令与 CI](#cli) · [数据格式](schema.json)
+
+<a id="exec"></a>
+## Any local command / 从平常的运行命令开始
+
+`exec` is available from v0.4.0. With the [portable CLI](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0.pyz), replace `python3 -m tracediff` with `python3 TraceDiff-0.4.0.pyz`. Run **one** command appropriate to your project. Use the same command again after a change. Run `python3 -m tracediff` in that directory to open the comparison. If you installed the current source with `python3 -m pip install .`, use `tracediff` instead of `python3 -m tracediff`. A matching portable build works from outside the repository.
+
+```bash
+python3 -m tracediff exec -- node app.js
+python3 -m tracediff exec -- java -jar bill.jar
+python3 -m tracediff exec -- ./solver
+python3 -m tracediff exec -- ruby bill.rb
+python3 -m tracediff exec --stdout json -- node examples/steps/checkout.mjs
+```
+
+把选项写在 `--` 之前，后面写平常的可执行程序及其参数。只需计时、退出状态时，不用改任何代码。要看结果，选择 `--stdout text` 或 `--stdout json`。要看内部步骤，使用 `--steps` 或 [OTLP](#otel)。普通 Python 脚本想自动展开函数和修改行，用 [run 或 watch](#profile)。对于常驻服务，优先跟踪单次请求，避免把服务器的整个生命周期当成一次业务耗时。
+
+| Option | Contract |
+|---|---|
+| `exec -- PROGRAM [ARG ...]` | Direct argument array, no extra shell. Inherits working directory, stdin, stdout and stderr. The command must already work on this machine. Default trace: a `process` node, wall time, exit code, labels and launcher metadata, not raw arguments, stdin, stderr or stdout. |
+| `--case cart` | A stable scenario key. Default is a short hash of the command **including** arguments, not the working directory, environment, input files or stdin. Use explicit non-sensitive cases to separate fixtures or align different executables. Use separate trace folders per project. |
+| `--label before` | Version label; defaults to a new `run-…` per execution. Automatic terminal comparison uses the previous record of this case. Use distinct stable labels for `suite` and repeat each label for `trends`. |
+| `--dir FOLDER` | Same directory selection as `run`. Open custom folders with `python3 -m tracediff serve --dir FOLDER --port 0`. Keep the trace folder outside input globs. |
+| `--stdout text` / `--stdout json` | Pipe stdout and copy bytes through. On success, score UTF-8 text (including line endings) or a single JSON value. Send diagnostics to stderr. At most 64 KiB; invalid, oversized, duplicate-key or unsafe numeric JSON is not a comparable value. Masking and snapshot limits still apply. A pipe can change TTY detection, buffering and timing. |
+| `--steps` / `--steps --io` | Consume the temporary step file described below. Metadata only by default. Use `--io` for bounded, explicit step values. Cannot combine with `--stdout`. |
+
+**Timing and exit codes.** The process interval includes launch, waits, any build inside the command and opt-in stdout forwarding. Build once before measuring compiled code. Total time is not the sum of overlapping steps. Matching command stamps are `unverified`: they identify the launcher, not the child VM, compiler or flags. Keep those conditions fixed yourself. The command's stdout remains for pipelines; TraceDiff writes its summary to stderr. With a valid capture, `exec` returns the child status (POSIX signals: `128 + signal`; raw negative return code in the record), **not** a regression verdict. Invalid invocation, failed launch or invalid trace data returns 2. Compare separately for CI.
+
+**Files and precision.** `run` and `exec` check the destination before launch and create the pending trace only after execution. Previous traces are still files: choose an external `--dir` if the program enumerates its input directory. For JSON stdout, steps and OTLP I/O, use strings for IDs above 9,007,199,254,740,991 and for high-precision decimals. If a number exceeds the safe range or changes on decimal round-trip (e.g. `1e-401` → `0`), `UNSAFE_NUMBER` excludes the requested JSON stdout as a whole, or only the affected fields of a step/span. Independent siblings remain comparable. Use integer cents for money.
+
+程序会遍历工作目录时，把 `--dir` 指向项目外；历史记录仍会被后续运行看到。金额建议用整数分，如 `600` 表示 6 元。大整数 ID 和高精度小数请用字符串，避免舍入后被误判为相等。
+
+### Step contract / 每个步骤只需一行 JSON
+
+With `--steps`, append UTF-8 JSON lines to the file named by `TRACEDIFF_STEPS`. Do not write step events to stdout. Write I/O only when `TRACEDIFF_STEP_IO` equals `1`. Here is one possible file:
+
+```jsonl
+{"node_id":"shipping","start_us":20,"duration_us":8,"input":{"amount":10000},"output":{"fee_cents":0}}
+{"node_id":"invoice","parent_id":"shipping","start_us":35,"duration_us":4,"input":{"amount":10000,"fee_cents":0},"output":{"total_cents":10000}}
+```
+
+- `node_id`: unique within the run and stable across versions; `process` is reserved. `name` is optional. `parent_id` defaults to `process`. Use `depends_on` for additional unique predecessors. No cycles or missing parents. For parallel workers use one clock origin and serialize writes.
+- `start_us` and `duration_us`: non-negative integer microseconds from an application monotonic origin and elapsed time, respectively. The end must fit inside the measured process lifetime. The application's zero is not the OS launch instant: the waterfall shows relative application positions, not exact VM startup.
+- `status`: `ok` by default or `error` (generic failure, no exception text). Optional `input` and `output` are independent JSON values. Explicit `null` counts; missing values do not. Encode large numeric identifiers as strings. Never put secrets into names or event content.
+- Close and flush before exit. A successful command with no events is a configuration error; a command failing before its first event still records its exit code. A malformed stream does not publish a partial file. Limits: 4,999 steps plus the process root, 32 MiB for the step stream and separately for the final trace.
+
+Run the [Node.js](../examples/steps/checkout.mjs) or [Go](../examples/steps/checkout.go) implementation without any runtime library. The following needs only Node.js and Python:
+
+```bash
+python3 -m tracediff exec --steps --io --case cart --label before -- node examples/steps/checkout.mjs baseline
+python3 -m tracediff exec --steps --io --case cart --label after -- node examples/steps/checkout.mjs candidate
+python3 -m tracediff suite before after --fail-on missing,error,output,skipped
+# Expected exit 1. Re-run the correct implementation under a new label:
+python3 -m tracediff exec --steps --io --case cart --label fixed -- node examples/steps/checkout.mjs baseline
+python3 -m tracediff suite before fixed --fail-on missing,error,output,skipped
+# Expected exit 0.
+```
+
+`shipping` first changes `/fee_cents` at the same amount; `invoice` receives the changed fee. The process root does not count as captured business I/O in step mode. To block removed or newly added nodes too, request `topology`. If the program already exports complete service traces, no step adapter is needed.
 
 <a id="profile"></a>
 ## From an edit to a measurement / 自动分析
@@ -10,7 +68,7 @@ Python 3.10+ · No mandatory runtime dependencies · JSONL schema v1
 Use the same Python environment, input data, working directory and flags before and after a change. The Python process must already be able to run your project. TraceDiff does not install that project's dependencies. A bare `python3 -m tracediff` opens existing records, or the bundled demo if none are present. The HTML viewer shows traces; it does **not** run code.
 
 ```bash
-# From this repository. With the portable build replace "-m tracediff" with "TraceDiff-0.3.0.pyz".
+# From this repository. With the local portable build replace "-m tracediff" with "TraceDiff-0.4.0.pyz".
 python3 -m tracediff run --lines examples/energy.py
 python3 -m tracediff watch --lines --source --io examples/energy.py
 ```
@@ -32,6 +90,12 @@ Use one of these commands in a clean directory or set a separate `--dir` for eac
 | `--port 0`, `--no-open` | For `watch`, `serve`, `demo` and `otel` web mode: choose a free port and/or skip browser launch. The terminal prints the URL. |
 
 **Only watch repeatable entry points.** The program runs with your normal permissions, including network calls and writes. Review its side effects first. Pausing the view does not stop reruns. The watcher polls file metadata and debounces saves. It does not watch arbitrary data files, environment changes, dynamically loaded modules or new, undiscovered files. A syntactically invalid entry is rejected; a bad save during an active session keeps the last valid records until you fix it.
+
+**Imports.** The profiler gives the target a script-style `__main__` and sets aside analyzer-loaded names shadowed by local modules (e.g. `json.py`). The script directory and project root normally come first. With Python `-I` or `-P` (3.11+), neither is prepended. Existing `PYTHONPATH` directories such as `src/` keep their order; `-E` and `-I` ignore them. Static indexing stays within the project root. Interpreter startup imports are preserved and the scoped cache is restored after execution.
+
+**When to prefer `exec`.** The profiler runs inside a Python interpreter. Code inspecting `sys.modules` or `sys.gettrace()` can still see the analyzer. Custom import hooks, startup code, mutations of shared modules and other threads can affect behavior. For native interpreter startup, use `exec -- python3 main.py`; this measures the command, not individual Python lines.
+
+如果脚本根据 `sys.modules`、跟踪钩子或插件加载顺序决定执行路径，优先用 `exec -- python3 main.py` 启动独立进程。需要函数级证据时再用 `run`，并用相同输入核对原生结果。
 
 ### Choose a measurement / 如何选采集模式
 
@@ -71,10 +135,10 @@ python3 -m tracediff otel examples/otel/before.json examples/otel/after.json --f
 - For repeats, `alignment.method` reports a complete unique input (`input`), a sole child with this label under a resolved parent (`parent`), a unique input under that parent (`parent_input`), or an unverified display pairing (`position`). Only the first three are scored. Repeated null, masked, missing or truncated inputs are not evidence of identity. Outputs, durations and OTLP trace/span IDs are never matching keys. Ignore rules apply to diff scoring, not alignment.
 - Unresolved repeats have `AMBIGUOUS_ALIGNMENT` and the neutral status `unresolved`, not green or an invented regression. Errors remain red. Inspect the raw sides; chronological pairing does not establish that a particular attempt moved, recovered or changed. `--fail-on ambiguous` can require identity evidence. A partial match still scores other nodes and total time. An incident edge is preserved with `scored=false` and excluded from the added/removed counters; see `summary.unscored_edges`. A resolved child can carry `ambiguous_parent` while its own I/O is still scored.
 - Repeated-run trends require an explicit `tracediff.node_id` on **every** OTLP span. Generated identities are pair-local; the engine rejects them with `UNSTABLE_OTLP_IDS` rather than merging unrelated samples. Use the Python `otel` command for a pair; the standalone HTML reads TraceDiff JSONL, not OTLP.
-- By default, compare identity, status, edges and latency. `--io` only reads the explicit `tracediff.input` and `tracediff.output` span attributes as strings (JSON when parseable). Successful spans need both to score I/O. Other attributes, original IDs and error details are not copied into the comparison. The mapping happens in memory; no TraceDiff files are written.
-- For policy checks use `--format text|markdown|json|impact`. In default web mode set thresholds and ignores in the dashboard. For source or per-line metrics use Python profiling, not OTLP imports.
+- By default, compare identity, status, edges and latency. `--io` reads `tracediff.input` and `tracediff.output` independently as strings (JSON when parseable). A missing output on a paired successful span sets a root gap; complete inputs can still establish identity. `--fail-on output,skipped` blocks an unverified result even if another span has equal output. Other attributes, original IDs and error details are not copied into the comparison. The mapping happens in memory; no TraceDiff files are written.
+- `otel` opens the dashboard by default. With `--fail-on`, `--max-total-ms`, ignore paths or non-default thresholds it prints a terminal report and exits. Choose `--format text|markdown|json|impact` explicitly to control the report. Explicit `--format web` does not accept CLI rules. For source or per-line metrics use Python profiling, not OTLP imports.
 
-每侧需要一份包含完整调用链的 OTLP/JSON 文件，不是任意日志。示例的路线计算从 20 增至 32 ms；启用 `--io` 可看到 3400 → 3620 米。重排的同名调用可用唯一输入或已对齐的父节点匹配。无法区分的重试按顺序展示为「待核对」，不判定节点耗时或 I/O，报错仍可见。生产环境优先提供稳定且不含隐私的业务 ID。
+每侧需要一份包含完整调用链的 OTLP/JSON 文件，不是任意日志。示例的路线计算从 20 增至 32 ms；启用 `--io` 可看到 3400 → 3620 米。带 `--io --fail-on output,skipped` 时直接输出终端报告，缺少输出的已配对节点会被点名，不必额外指定 `--format`。重排的同名调用可用唯一输入或已对齐的父节点匹配。无法区分的重试按顺序展示为「待核对」，不判定节点耗时或 I/O，报错仍可见。生产环境优先提供稳定且不含隐私的业务 ID。
 
 <a id="sdk"></a>
 ## 1. SDK capture / 采集
@@ -159,7 +223,7 @@ Server commands run until stopped; use separate terminals. With an SDK install u
 
 - `diff BASE TARGET`: two IDs from the selected catalog, or paths ending in `.jsonl`. `--threshold 20 --min-delta-ms 0`: regress only when the percent **and** absolute increases are strictly greater. `--max-total-ms 400`: fail if target wall time exceeds the absolute budget regardless of relative change.
 - `suite BASE_VERSION TARGET_VERSION`: independently select the newest run by timestamp for each case in both versions. Ties break by descending run ID. No version, no shared cases, or a damaged catalog is an input error, not a green build. Default failures: `missing,error,output,warning`. A target-only case is listed as `new`. A missing case can be explicitly permitted with a different rule set. For reproducible CI use a clean, per-build trace directory populated by the same fixtures in both builds.
-- `trends BASE_VERSION TARGET_VERSION`: compare the most recent N independent samples per version for exactly one `--case`. `--limit` accepts 1–200 (default 20). `--min-samples` is at least 2 (default 5). All recorded attempts, including errors, enter latency statistics; read error counts alongside the timing signal.
+- `trends BASE_VERSION TARGET_VERSION`: compare the most recent N independent samples per version for exactly one `--case`. Like `suite`, requires **different** version labels (`SAME_VERSION`, exit 2). Reusing a run ID within or across cohorts is invalid (`DUPLICATE_RUN_ID`). `--limit` accepts 1–200 (default 20). `--min-samples` is at least 2 (default 5). All recorded attempts, including errors, enter latency statistics; read error counts alongside the timing signal.
 - `--format text|markdown|json`: only the single-pair JSON report includes complete node payloads. The suite JSON contains identifiers, reasons and metrics. Plain or Markdown reports omit raw I/O but are not anonymous.
 - `--ignore /input/id --ignore '/output/items/*/timestamp'` skips selected JSON Pointer subtrees while scoring paired records. `*` matches exactly one segment. Escape `~` as `~0` and `/` as `~1`. Quote wildcards in the shell. Rules apply to **all nodes** in this comparison. Missing vs present parent containers remain structural edits at the parent path. Never use ignore rules as redaction.
 
@@ -196,9 +260,11 @@ New Python captures add one optional `measurement` object on `run_end`. A mode d
 
 `gate.skipped` names **requested** rules without enough evidence for a verdict. Examples: no comparable outputs, no source index, a called edit with unknown line hits, uncertain edges under `topology`, or no adequate cohorts. A known violation takes priority. With `--fail-on output,uncovered,skipped`, either a violation or a skip of either requested check fails CI. `skipped` alone requests no substantive check. It does **not** mean every call was captured: e.g. a sampled prefix can still be compared. To reject limited capture as well, include `warning` or inspect the sample counts separately.
 
-**Strict output example:** `python3 -m tracediff diff base.jsonl target.jsonl --fail-on output,skipped --format json`. A generator that only yields, an unfinished return, or a truncated field on a paired business node leaves `output` skipped unless a difference is proven. This holds even if a separate helper returns the same value. Module/class frames never count as business results. A regular function returning `None` is comparable. To verify yielded data, capture a bounded materialized result with a dedicated SDK span around the iteration; the automatic profiler does not consume generators. Include `error` to block execution failures independently.
+**Strict output example:** `python3 -m tracediff diff base.jsonl target.jsonl --fail-on output,skipped --format json`. A generator that only yields, an unfinished return, a failed or metadata-only call, or a truncated field on a paired business node leaves `output` skipped unless a difference is proven. This holds even if a separate helper returns the same value. Module/class frames and process roots without requested stdout never count as business results. A regular function returning `None` is comparable. To verify yielded data, capture a bounded materialized result with a dedicated SDK span around the iteration; the automatic profiler does not consume generators. Include `error` to block execution failures independently.
 
-A legacy and a scoped source index cannot establish source equivalence: `SOURCE_INDEX_MISMATCH` skips `code` and `uncovered`. Re-run both versions with the same profiler.
+`gate.unverified_io` identifies paired nodes missing evidence for requested input/output checks. Each field lists the total `count` and up to 40 node IDs, not the payload. Suite JSON carries the same detail in each affected case. A confirmed change still fails even if other fields are incomplete.
+
+Incompatible source fingerprints (including v0.3.0 vs `source_format: logical-v1`) trigger `SOURCE_INDEX_MISMATCH`. Both engines skip source comparison; the CLI marks requested `code` and `uncovered` checks skipped, not unchanged. Output evidence remains usable. Re-run both versions with the same profiler.
 
 For a paired suite case, `pass` means all requested checks ran without failure, `partial` means some were skipped, `skipped` means all requested checks were skipped, and `fail` takes precedence. New and missing cases retain their own states. Without the `skipped` rule, a skip is not in itself a policy failure. A custom `--fail-on` replaces the defaults.
 

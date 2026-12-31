@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter_ns
 
-from ..engine.validation import MAX_NODES, TraceError, validate_node, validate_run
+from ..engine.validation import MAX_NODES, TraceError, validate_meta, validate_node, validate_run
 from .reader import MAX_BYTES
 
 
@@ -60,6 +60,30 @@ class RunWriter:
         )
         self.start_ns = perf_counter_ns()
 
+    def _footer(self, status, duration):
+        return {
+            **self.identity,
+            "type": "run_end",
+            "node_count": len(self.skeleton),
+            "duration_ms": duration,
+            "measurement": self.measurement,
+            "status": status,
+            "started_at": self.started_at,
+        }
+
+    def preflight(self):
+        """Catch bad launch options without putting a pending trace in the workload's inputs."""
+        validate_meta(self._footer("ok", 0))
+        parent = self.path.parent
+        if parent.is_symlink():
+            raise TraceError("INVALID_DIRECTORY")
+        while not parent.exists():
+            if parent.is_symlink() or parent == parent.parent:
+                raise TraceError("INVALID_DIRECTORY")
+            parent = parent.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+            raise TraceError("INVALID_DIRECTORY", "Choose a writable trace directory with --dir")
+
     def start(self):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink():
@@ -90,13 +114,14 @@ class RunWriter:
                     **{
                         k: v
                         for k, v in record.items()
-                        if k not in ("source_index", "profile", "capture_gaps")
+                        if k not in ("source_index", "source_format", "profile", "capture_gaps")
                     },
                     "tags": {},
                     "input": None,
                     "output": None,
-                    "status": "ok",
-                    "error": None,
+                    "error": {"type": "error", "message": "", "stack": ""}
+                    if record["error"]
+                    else None,
                 }
             )
 
@@ -107,15 +132,7 @@ class RunWriter:
             else (perf_counter_ns() - self.start_ns) // 1000 / 1000
         )
         with self.lock:
-            meta = {
-                **self.identity,
-                "type": "run_end",
-                "node_count": len(self.skeleton),
-                "duration_ms": duration,
-                "measurement": self.measurement,
-                "status": status,
-                "started_at": self.started_at,
-            }
+            meta = self._footer(status, duration)
             validate_run({"nodes": self.skeleton, "meta": meta})
             self._write(meta)
             self.stream.close()

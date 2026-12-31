@@ -74,6 +74,13 @@ def _execution_scope(node):
     )
 
 
+def expects_field(node, field):
+    """Exclude only structural frames and unrequested process streams from strict I/O."""
+    if "process" in node:
+        return field == "output" and node["process"]["stdout"] is not None
+    return not _execution_scope(node)
+
+
 def _gaps(node, field, multi, prefix):
     if "capture_gaps" not in node:
         # Old records shared warnings across inputs, outputs, tags and errors.
@@ -108,11 +115,25 @@ def diff_io(base: dict | None, target: dict | None, ignore: list[str], *, aligne
     )
     # A generator yield or unfinished frame has no observed return. Its
     # placeholder null is not a business value; its arguments remain useful.
-    missing_return = captured and any(
-        {"GENERATOR_OUTPUT_OMITTED", "SUSPENDED"}.intersection(n.get("capture_warnings", ()))
-        for n in (base, target)
+    # A command observes neither stdin nor argv as business inputs. Do not
+    # compare one side's decoded JSON with the other side's literal stdout.
+    process = captured and ("process" in base or "process" in target)
+    modes = [n.get("process", {}).get("stdout") for n in (base, target)] if process else []
+    unlike = process and (modes[0] != modes[1] or ("process" in base) != ("process" in target))
+    missing_return = (
+        unlike
+        or captured
+        and any(
+            {"GENERATOR_OUTPUT_OMITTED", "SUSPENDED"}.intersection(n.get("capture_warnings", ()))
+            for n in (base, target)
+        )
     )
-    returned = captured and not missing_return and base["status"] == target["status"] == "ok"
+    returned = (
+        captured
+        and not missing_return
+        and (not process or modes[0] is not None)
+        and base["status"] == target["status"] == "ok"
+    )
     result = {}
     multi = captured and any(n.get("profile", {}).get("io_count", 0) > 1 for n in (base, target))
     # A missing tail beyond the recorded sample budget is not a removal.
@@ -128,7 +149,7 @@ def diff_io(base: dict | None, target: dict | None, ignore: list[str], *, aligne
             result["sample_prefix"] = min(counts)
     for field in ("input", "output"):
         ops = []
-        paired = returned if field == "output" else captured
+        paired = returned if field == "output" else captured and not process
         gaps = set()
         if paired:
             for row in (base, target):

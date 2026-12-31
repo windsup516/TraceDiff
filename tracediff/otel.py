@@ -10,8 +10,8 @@ from pathlib import Path
 from .engine import TraceError, validate_run
 from .engine.otel_alignment import spare_id
 from .engine.validation import MAX_NODES
-from .sdk.serializer import Snapshot
-from .storage.reader import MAX_BYTES, parse_record
+from .sdk.serializer import capture_fields
+from .storage.reader import MAX_BYTES, parse_record, parse_value
 
 
 def _invalid(message="Expected OTLP/JSON resourceSpans with one complete trace per file"):
@@ -113,9 +113,8 @@ def _us(ns):
 def _payload(value):
     # stringValue stores JSON; ordinary non-JSON strings remain text.
     try:
-        record = parse_record(b'{"payload":' + value.encode("utf8") + b"}", 1)
-        return record["payload"] if len(record) == 1 else value
-    except (TraceError, UnicodeError):
+        return parse_value(value.encode("utf8"), portable=True)
+    except (ValueError, RecursionError):
         return value
 
 
@@ -169,19 +168,13 @@ def read_otel(path, label, case, *, with_io=False):
             if s["failed"]
             else None
         )
-        inp = out = None
-        gaps = {}
-        if with_io and "tracediff.input" in attrs and ("tracediff.output" in attrs or error):
-            snapshot = Snapshot("full", (), 65536)
-            inp = snapshot.take(_payload(attrs["tracediff.input"]), "input")
-            if not error:
-                out = snapshot.take(_payload(attrs["tracediff.output"]), "output")
-            if snapshot.known:
-                inp = snapshot.scrub(inp, "input")
-            gaps = snapshot.gaps
-            warnings.extend(sorted(snapshot.warnings))
-        else:
-            warnings.append("METADATA_ONLY")
+        fields = {
+            k: _payload(attrs["tracediff." + k])
+            for k in ("input", "output")
+            if "tracediff." + k in attrs
+        }
+        inp, out, gaps, notices = capture_fields(fields, with_io, bool(error))
+        warnings.extend(notices)
         node = {
             **identity,
             "type": "node",

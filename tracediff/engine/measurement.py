@@ -2,6 +2,8 @@
 
 DEFAULT_IO_LIMIT = 8
 MAX_IO_LIMIT = 128
+PROFILERS = ("settrace", "settrace+monitoring")
+COMMANDS = ("exec", "exec-json", "exec-text", "exec-steps")
 MODE = ("collector", "lines", "io")
 RUNTIME = ("implementation", "python", "platform", "machine")
 
@@ -30,7 +32,7 @@ def check_timing(runs):
     limits = {
         s.get("io_limit", DEFAULT_IO_LIMIT)
         for s in stamps
-        if s.get("io") and s["collector"] != "sdk"
+        if s.get("io") and s["collector"] in PROFILERS
     }
     sdk = [s for s in stamps if s.get("io") and s["collector"] == "sdk"]
     budgets = {s["max_chars"] for s in sdk if "max_chars" in s}
@@ -54,5 +56,7 @@ def check_timing(runs):
     if len({r["meta"]["case_id"] for r in runs}) > 1:
         differences.append("case_id")
         warnings.append("CASE_MISMATCH")
-    status = "incomparable" if warnings else "matched" if "python" in stamps[0] else "unverified"
+    # The stamp identifies TraceDiff's launcher, not the child runtime.
+    verified = "python" in stamps[0] and stamps[0]["collector"] not in COMMANDS
+    status = "incomparable" if warnings else "matched" if verified else "unverified"
     return {"status": status, "differences": differences}, warnings

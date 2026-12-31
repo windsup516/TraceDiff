@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { join, resolve } from 'node:path'
@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline'
 
 const local = pathToFileURL(resolve('../dist/TraceDiff.html')).href
 const demo = (name: string) =>
-  resolve('..', 'tracediff', 'demo', name.startsWith('energy') ? 'compute' : 'fixtures', name + '.jsonl')
+  resolve('..', 'tracediff', 'demo', name.startsWith('demo-') ? 'fixtures' : 'compute', name + '.jsonl')
 const edit = (page: Page, name: string) => page.locator('[data-edit="' + name + '"]')
 const node = (page: Page, name: string) => page.locator('[data-node="' + name + '"]')
 const output = (page: Page) =>
@@ -115,6 +115,7 @@ test('offline computation: open per-call timings and export a payload-free edit 
 for (const [name, base, target] of [
   ['gateway', 'demo-v1', 'demo-v2'],
   ['compute', 'energy-v1', 'energy-v2'],
+  ['cart', 'cart-node', 'cart-go'],
   ['429', 'demo-v1', 'demo-429'],
 ]) {
   test(
@@ -817,4 +818,138 @@ test('both viewers reject invented capture paths, invalid scales and malformed b
       await page.keyboard.press('Escape')
     }
   }
+})
+
+test('Unicode line breaks use the same ranges in the report and text drawer', async ({ page }) => {
+  const pair = recordedPair(
+    [
+      'def sample(side, value):',
+      '    with trace_run(side, case_id="text", directory=folder, strict=True) as run:',
+      '        with trace_node("Text", node_id="text") as span: span.set_output(value)',
+      '    return run.path.read_text(encoding="utf8")',
+      'before = sample("A", "first" + chr(0x2028) + "old" + chr(0x85) + "last")',
+      'after = sample("B", "first" + chr(0x2028) + "new" + chr(0x85) + "last")',
+    ].join('\n'),
+  )
+  const result = await bothViewers(page, pair, async (p) => {
+    await node(p, 'text').click()
+    await output(p)
+    await expect(p.locator('.code-body .code-line')).toHaveCount(3)
+    await expect(p.locator('.code-line.edits .left code')).toHaveText('old')
+    await expect(p.locator('.code-line.edits .right code')).toHaveText('new')
+    await p.keyboard.press('Escape')
+  })
+  expect(result.nodes[0].io_diff.output_ops[0].lines[1].op).toBe('replace')
+})
+
+test('repeated lines use the same changed and hit lines in both viewers', async ({ page }) => {
+  const pair = recordedPair(
+    [
+      'a = "def f(x):\\n    n=0\\n    if x:\\n        n+=1\\n    if x:\\n        n+=2\\n    return n\\nf(False)\\n"',
+      'before = record("A",a)',
+      'after = record("B",a.replace("if x:", "if not x:", 1).replace("+=2", "+=1"))',
+    ].join('\n'),
+  )
+  const d = await bothViewers(page, pair, async (p) => {
+    await edit(p, 'f').click()
+    await expect(p.locator('.change-after')).not.toContainText('Not hit')
+    await p.keyboard.press('Escape')
+  })
+  expect(d.code_changes[0].after_lines).toEqual([3, 4])
+  expect(d.code_changes[0].hit_after).toEqual([3, 4])
+})
+
+for (const mode of ['steps', 'stdout']) {
+  test('process and step visibility in server + portable HTML: ' + mode, async ({ page }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tracediff-exec-'))
+    function run(label: string) {
+      const options = mode === 'steps' ? ['--steps', '--io'] : ['--stdout', 'json']
+      const argv = [
+        '-m',
+        'tracediff',
+        'exec',
+        '--dir',
+        dir,
+        '--label',
+        label,
+        '--case',
+        'checkout',
+        ...options,
+        '--',
+        process.execPath,
+        'examples/steps/checkout.mjs',
+        label,
+      ]
+      const child = execFileSync(process.env.PYTHON || 'python3', argv, {
+        cwd: resolve('..'),
+        stdio: 'pipe',
+      })
+      expect(JSON.parse(child.toString())).toEqual({ total_cents: label === 'baseline' ? 10000 : 10600 })
+      return readFileSync(join(dir, label, readdirSync(join(dir, label))[0]))
+    }
+    try {
+      const report = await bothViewers(page, [run('baseline'), run('candidate')], async (p) => {
+        await node(p, 'process').click()
+        await expect(p.locator('dialog')).toContainText('Exit code 0 → 0')
+        if (mode === 'steps') {
+          await expect(p.locator('.diff-top')).toContainText('Timing and exit code only')
+          await p.keyboard.press('Escape')
+          await node(p, 'shipping').click()
+          await expect(p.locator('.op code')).toHaveText('/output/fee_cents')
+        } else {
+          await expect(p.locator('.op code')).toHaveText('/output/total_cents')
+          await p.locator('.detail-tabs button').filter({ hasText: 'Input' }).click()
+          await expect(p.locator('.diff-top')).toContainText('does not record arguments or stdin')
+        }
+        await p.keyboard.press('Escape')
+      })
+      expect(report.timing_check.status).toBe('unverified')
+      expect(report.summary.output_drifts).toBe(mode === 'steps' ? 2 : 1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+}
+
+test('older fingerprints suppress only code verdicts, not a proven change in output', async ({
+  page,
+}) => {
+  const pair = recordedPair(
+    [
+      'a = record("A", "def f(): return 15\\nf()\\n")',
+      'rows = [json.loads(line) for line in a.splitlines()]',
+      'rows[0].pop("source_format", None)',
+      'before = "".join(json.dumps(row)+"\\n" for row in rows)',
+      'after = record("B", "def f(): return 10\\nf()\\n")',
+    ].join('\n'),
+  )
+  const d = await bothViewers(page, pair, async (p) => {
+    await expect(p.locator('.notice.warning')).toContainText('Source index formats differ')
+  })
+  expect(d.code_changes).toEqual([])
+  expect(d.summary.output_drifts).toBe(1)
+  expect(d.nodes.some((n: { reasons: string[] }) => n.reasons.includes('code_changed'))).toBe(false)
+})
+
+test('supplementary characters in step IDs and JSON pointers sort by Unicode code point', async ({
+  page,
+}) => {
+  const pair = recordedPair(
+    [
+      'def record_values(side, val):',
+      '    with trace_run(side, case_id="unicode", directory=folder, strict=True) as run:',
+      '        for name in ("\\U00020000", "\\uff21"):',
+      '            with trace_node(name, node_id=name) as span:',
+      '                span.set_input({"value":100})',
+      '                span.set_output({"\\U00020000": val, "\\uff21": val})',
+      '    return run.path.read_text(encoding="utf8")',
+      'before = record_values("A", 0)',
+      'after = record_values("B", 600)',
+    ].join('\n'),
+  )
+  const d = await bothViewers(page, pair, async (p) => {
+    await expect(p.locator('.node-card')).toHaveCount(2)
+  })
+  expect(d.nodes[0].node_id).toBe('\uff21')
+  expect(d.nodes[0].io_diff.output_ops[0].path).toBe('/\uff21')
 })

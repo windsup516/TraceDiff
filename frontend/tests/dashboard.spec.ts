@@ -51,6 +51,24 @@ test('IO drift, field ignore and recovery', async ({ page }) => {
   await expect(card(page, 'model')).toHaveClass(/tone-changed/)
 })
 
+test('cross-language example opens from the demo menu without a local toolchain', async ({ page }) => {
+  await page.locator('.scenario').click()
+  await page.locator('[data-demo="cart"]').click()
+  await expect(page.locator('h1')).toContainText('跨语言订单计算')
+  await expect(page.locator('.node-card')).toHaveCount(3)
+  await expect(page.locator('.react-flow__edge')).toHaveCount(2)
+  await expect(page.locator('.command-note')).toContainText('包含进程启动')
+  await expect(card(page, 'shipping')).toContainText('运费计算')
+  await card(page, 'shipping').click()
+  await expect(page.locator('.op code')).toHaveText('/output/fee_cents')
+  await expect(page.locator('.code-line.edits')).toContainText('600')
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await expect(card(page, 'invoice')).toBeVisible()
+  await b(page, '趋势分析').click()
+  await expect(page.getByText(/内置跨语言订单实测，每种实现仅运行一次/)).toBeVisible()
+})
+
 test('429, removed path, error stack, graph modes', async ({ page }) => {
   await page.locator('.scenario').click()
   await page.locator('.demo-menu .popup button').last().click()

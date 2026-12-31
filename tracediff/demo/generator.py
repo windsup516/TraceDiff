@@ -101,15 +101,13 @@ def scenarios():
 
 
 def samples():
-    """A short reproducible history for the Trends view. These are explicitly synthetic."""
+    """Pinned public calculations plus synthetic gateway cohorts for the Trends view."""
     from ..storage.reader import loads_run
 
     runs = scenarios()
     folder = files("tracediff.demo").joinpath("compute")
-    for version in ("v1", "v2"):
-        runs.append(
-            loads_run(folder.joinpath(f"energy-{version}.jsonl").read_text(encoding="utf8"))
-        )
+    for key in ("energy-v1", "energy-v2", "cart-node", "cart-go"):
+        runs.append(loads_run(folder.joinpath(key + ".jsonl").read_text(encoding="utf8")))
     for version in ("v1", "v2"):
         for i, jitter in enumerate(
             (1, -1, 2, 0, -2, 1, 1, -1, 0, -2, 2, 1, -1, 0, -2, 0, 1, -1, 0)

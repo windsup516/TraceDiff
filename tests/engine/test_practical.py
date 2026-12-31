@@ -95,3 +95,21 @@ def test_small_samples_and_inconsistent_cases(run):
     with pytest.raises(TraceError) as err:
         trends(a, [run(case_id="different")])
     assert err.value.code == "CASE_MISMATCH"
+
+
+def test_trends_rejects_same_version_even_with_distinct_run_ids(run):
+    from tracediff.engine import TraceError, trends
+
+    with pytest.raises(TraceError) as exc:
+        trends([run(run_id="one")], [run(run_id="two")])
+    assert exc.value.code == "SAME_VERSION"
+
+
+def test_trends_rejects_the_same_observations_under_different_labels(run):
+    from tracediff.engine import TraceError, trends
+
+    a = [run(run_id="first"), run(run_id="shared")]
+    b = [run(version="v2", run_id="second"), run(version="v2", run_id="shared")]
+    with pytest.raises(TraceError) as exc:
+        trends(a, b)
+    assert exc.value.code == "DUPLICATE_RUN_ID"

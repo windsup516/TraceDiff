@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Run a local executable with `exec -- PROGRAM [ARG ...]`. Preserve normal streams by default; record elapsed time and exit status. Opt into bounded text/JSON stdout comparison or application-reported steps. Include Node.js and Go checkout examples. Process timings identify the launcher, not the child runtime.
+- Avoid preloading an analyzer dependency in place of a project-local Python module. Respect isolated/safe import paths; restore the scoped import cache and script environment even on failure. Defer creation of pending traces in `run` and `exec` until after execution. Do not attribute a previously caught exception to a subsequent normal exit.
+- Include explicit logical line joins in Python source fingerprints. Both comparators use the same repeated-line matching, permutation and oversized-window policies for coverage; text ranges preserve line endings.
+- Score OTLP inputs and outputs independently. Missing evidence on a paired span now blocks strict output checks even when a sibling is complete. Identify affected nodes in `gate.unverified_io`. OTLP commands with CI rules default to a terminal report. Do not infer equality from rounded JSON numbers in command output, steps or OTLP fields.
+- Reject identical version labels and reused run IDs in trends. Keep the CLI, API and offline comparison defaults in sync.
+- JSONL remains version 1, with optional `process` metadata, `source_format` and new `exec` collectors. Use a matching viewer. Comparing older fingerprints with `logical-v1` skips source checks automatically; recapture both sides to check edits and coverage.
+
 ## 0.3.0
 
 - Preserve declaration order in enclosing fingerprints without changing function IDs. Separate defaults, decorators, class bodies and calls. Unknown line evidence is not a miss. Skip incompatible legacy/scoped source indexes.

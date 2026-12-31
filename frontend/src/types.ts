@@ -56,6 +56,7 @@ export interface CodeEdit {
   after_lines: number[]
   before_text: string[]
   after_text: string[]
+  alignment_limited?: boolean
   bindings_before?: Binding[]
   bindings_after?: Binding[]
   unknown_before?: number[]
@@ -63,7 +64,8 @@ export interface CodeEdit {
 }
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
 export type Measurement = {
-  collector: 'settrace' | 'sdk' | 'settrace+monitoring'
+  collector:
+    'settrace' | 'sdk' | 'settrace+monitoring' | 'exec' | 'exec-text' | 'exec-json' | 'exec-steps'
   lines: boolean
   io: boolean
   max_chars?: number
@@ -98,7 +100,9 @@ export interface Listing {
   issues: { code: string; file?: string; id?: string }[]
 }
 export interface RawNode {
+  process?: { exit_code: number; stdout: 'text' | 'json' | null }
   profile?: Profile
+  source_format?: 'logical-v1'
   source_index?: SourceSymbol[]
   node_id: string
   name: string

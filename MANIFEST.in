@@ -1,6 +1,6 @@
 include README.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md Makefile TraceDiff.command
 recursive-include docs *.md *.json *.png
-recursive-include examples *.py *.json
+recursive-include examples *.py *.json *.mjs *.go
 recursive-include scripts *.py
 recursive-include tests *.py
 include frontend/package.json frontend/package-lock.json frontend/index.html frontend/tsconfig.json frontend/vite.config.ts frontend/playwright.config.ts frontend/.prettierrc.json
