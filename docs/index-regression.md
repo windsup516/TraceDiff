@@ -176,6 +176,8 @@ for group in ("baseline", "upgrade", "fixed"):
 
 还有一种容易误判的情况：两次运行分别是 `A → B` 和 `B → A`，合在一起却有环。报告保留两条边，合并视图优先画目标的方向。会形成环的历史边带有 `layout: false`，切到「基准」仍能看到它。下方有[独立复现](#graph-replay)，以及穷举四个带标签节点的全部 294,849 对有向无环图来检查合并规则的脚本。
 
+<a id="rank-depth"></a>
+
 ## 给修复写一个能失败的测试
 
 只按路径和锚点组成的章节 ID 复用，原文档上可以做到零重建，64 条排名也没变。可它已经漏了上面四条标题更新。如果用同一批语料调好参数，又只用同一批查询来验收，很容易把这个策略保留下来。
@@ -195,20 +197,36 @@ with ZipFile("replay/records/checks.zip") as z:
         return row["input"]["query"], row["output"]
 
     wrong = []
+    count_only = 0
+    by_depth = [0] * 5
     for q in range(1, 65):
         query, expected = ranks("oracle", q)
         name, actual = ranks("id-only", q)
         assert name == query
         assert ranks("fixed", q) == (query, expected)
+        count_only += len(actual) != len(expected)
+        for k in range(1, 6):
+            by_depth[k - 1] += actual[:k] != expected[:k]
         if actual != expected:
             wrong.append(query)
         if query == "middleware order":
             print("full:", expected[3:])
             print("cached:", actual[3:])
     print(len(wrong), "of 64")
+    print("count only:", count_only, "ordered top-k:", by_depth)
+    assert count_only == 0 and by_depth == [2, 4, 8, 11, 13]
 ```
 
 以 `middleware order` 为例：前三名相同；第四名本应是 `en/docs/release-notes.md#docs_2`，错误版本却给出 `en/docs/reference/middleware.md#middleware`，第五名也跟着改变。如果只检查第一名或者返回条数，这条用例会误过。
+
+把同一组输出交给六种断言，结果差别有多大？下表的列是**替代方案，不是相加的六组查询**。按顺序比较前 k 项，不足 k 项就比较整个列表。
+
+| 更新后的 64 条查询 | 仅比条数 | 前 1 名 | 前 2 名 | 前 3 名 | 前 4 名 | 前 5 名 |
+|---|---:|---:|---:|---:|---:|---:|
+| 发现偏差的查询数 | 0 | 2 | 4 | 8 | 11 | 13 |
+| 相对完整返回列表漏掉的偏差 | 13 | 11 | 9 | 5 | 2 | 0 |
+
+如果下游读取五个片段，只比较第一名就会漏掉 **11 条**。反过来，如果应用只展示一个结果，不应仅凭第五名改变就拦截发布。这里验证的是缓存能否复现全量结果，不是评价检索相关性。可以[直接查看第四、五名发生变化的记录](https://windsup516.github.io/TraceDiff/field/#view=gate&lang=zh&corpus=update&policy=id-only)，再把策略切到「修正缓存键」。
 
 ## 放进 CI 时，分开判断正确性和性能
 
@@ -254,6 +272,8 @@ Start at the slowest stage. Reindexing wrote **0 rows before and 9,957 after**. 
 The consumer keyed each section on its identity, its HTML body and the entire flattened heading object. The newer parser included two extra properties: `html` and `data-toc-label`. Either one, even an empty string, invalidated the whole cache. There are four possible combinations of these properties. Run `python3 -I -B replay/isolate_fields.py` to test all of them on both snapshots. Excluding both but keeping the fields the application uses left just four title whitespace changes. The median returned to **169.596 ms**. The index still rebuilds postings from the full row set.
 
 The second snapshot exposes a bad fix. Reusing every entry with the same ID misses edits to existing sections. Compared with a clean rebuild, this left **391 stale rows** and changed **13 out of 64 rankings**. Try `middleware order`: the top three entries still match, but the fourth and fifth differ. The corrected strategy rebuilt 740 sections, reused 9,450 and removed 10. Across both snapshots it passed all 178 business checks. The clean build shares tokenization and scoring code with the candidate; the comparison tests cache correctness, not search quality.
+
+**What does a passing assertion cover?** With ID-only reuse on the second snapshot, comparing only list lengths caught none of the 13 differences. Checking ordered prefixes of length 1 through 5 caught **2, 4, 8, 11 and 13** respectively. These are nested checks on the same 64 queries, not separate samples. If a downstream component consumes five results, testing just the first misses 11 changes. The [ranking snippet](#rank-depth) recomputes this from the recorded output lists.
 
 **How to reproduce.** Unzip the kit. The three standard-library Python snippets above can each be run from its root. The first runs the bundled wheels in separate processes, the second computes nearest-rank percentiles from the 180 saved traces, and the third compares the ordered result lists in the contract archive. For all checks run `python3 -I -B replay/verify.py`. To recompute the index from source documents run `python3 -I -B replay/replay.py`. To take new measurements add `--samples 60 --save my-run` with a new output directory.
 
