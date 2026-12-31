@@ -43,7 +43,7 @@ python3 scripts/portable.py
 python3 dist/TraceDiff-0.4.0.pyz demo --no-open
 ```
 
-`npm run standalone` writes `dist/TraceDiff.html` (from the repository root). Run this before browser tests. The downloaded HTML has a separate in-browser comparator; keep public report structures and thresholds in sync with Python and test both code paths. CI deploys only the resulting HTML, never a trace folder. The Pages step is limited to the upstream repository's main branch.
+`npm run standalone` writes `dist/TraceDiff.html` (from the repository root). Run this before browser tests. The downloaded HTML has a separate in-browser comparator; keep public report structures and thresholds in sync with Python and test both code paths. On the upstream main branch only, Pages serves the viewer at the root and a separately packaged [public case study](docs/index-regression.md) under `/field/`. The build checks the fixed SHA-256 of the v0.4.0 public kit and its self-contained HTML. It never scans local records or executes case code. To stage both locally after building the viewer, run `python3 .github/field_pages.py /path/to/TraceDiff-0.4.0-field-kit.zip` from the repository root.
 
 The portable file serves the bundled dashboard without writing assets to disk. The wheel installs the SDK and CLI. Verify both from a clean directory. The source tree includes demo fixtures and GUI screenshots; do not replace them with non-public data.
 

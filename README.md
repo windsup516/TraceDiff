@@ -3,13 +3,21 @@
   <h1>TraceDiff</h1>
   <p><strong>Git diff for program execution.</strong><br>
   Git 告诉你改了什么，TraceDiff 告诉你哪些改动跑到了、结果哪里变了、时间花在哪一步。</p>
-  <p><a href="https://windsup516.github.io/TraceDiff/?demo=cart&amp;lang=zh"><b>在线体验</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
+  <p><a href="https://windsup516.github.io/TraceDiff/field/"><b>交互实测</b></a>　·　<a href="https://windsup516.github.io/TraceDiff/field/#view=map&amp;lang=en">Interactive case study</a>　·　<a href="https://windsup516.github.io/TraceDiff/?demo=cart&amp;lang=zh">原版看板</a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
   <p><a href="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml"><img src="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>　Python 3.10+　·　No runtime dependencies　·　MIT</p>
 </div>
 
-[![TraceDiff · 电费计算的三处修改与五个执行节点](docs/screenshots/compute-zh.png)](https://windsup516.github.io/TraceDiff/?demo=compute&lang=zh)
+**64 条查询排名都没变，为什么耗时翻了一倍？** 对同一批 1,014 份公开文档，升级依赖后本地索引更新和查询的 P50 从 **167.45 ms** 增至 **362.20 ms**。分词耗时增加最多，最早变化的却是上游的目录元数据。
 
-**TraceDiff 把两次运行放在同一张图上。** 同一笔订单，改完代码为什么多收 6 元？哪个步骤变慢了？本地对比程序的结果、耗时和执行路径，无需账户、数据库、Docker 或模型密钥。
+[![TraceDiff 实测导览：从分词回退追到目录元数据的两个新字段](docs/screenshots/index-rebuild-zh.png)](https://windsup516.github.io/TraceDiff/field/)
+
+**[点开执行路径](https://windsup516.github.io/TraceDiff/field/)** → 在「目录元数据」看 I/O，再切换缓存键。两个新增字段让 9,957 节全部重建。修正后只重建 4 节，P50 回到 **169.60 ms**。如果只按 ID 复用呢？[换一批文档](https://windsup516.github.io/TraceDiff/field/#view=gate&lang=zh&corpus=update&policy=id-only)，会漏掉 391 条过期记录。
+
+[源码命中](https://windsup516.github.io/TraceDiff/field/#view=code&lang=zh) · [60 轮耗时](https://windsup516.github.io/TraceDiff/field/#view=time&lang=zh) · [排查笔记与验证脚本](docs/index-regression.md) · [下载离线实验包](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip)
+
+> 这是用 TraceDiff v0.4.0 做的独立实验，非上游事故。实测导览提供额外的交互讲解，原版工具和导览源码都在包里。每组 60 次热缓存运行，含 SDK，不含加载和渲染。
+
+**TraceDiff 在本地对比两次运行的结果、耗时和执行路径。** 无需账号、数据库、Docker 或模型密钥。先直接跑原有命令，需要看内部步骤时再加采集。
 
 ### 已经有一条运行命令？在前面加 `tracediff exec --`
 
@@ -200,6 +208,10 @@ flowchart LR
 ## English
 
 **Git diff for program execution.** Follow a calculation from changed lines to call counts, per-step costs, and differences in the final result. No account, database, Docker, model key or runtime package dependency.
+
+**[64 rankings matched. Why did the runtime double?](https://windsup516.github.io/TraceDiff/field/#view=map&lang=en)** A change in heading metadata invalidated 9,957 cache entries in a local BM25 index. Reindexing was the largest slowdown, but an upstream node was the first to produce different output for the same recorded input. Fixing the key brought median update and retrieval time from 362.20 ms back to 169.60 ms (baseline: 167.45 ms). An ID-only shortcut [left 391 stale rows](https://windsup516.github.io/TraceDiff/field/#view=gate&lang=en&corpus=update&policy=id-only) on a newer snapshot.
+
+[Source-line probe](https://windsup516.github.io/TraceDiff/field/#view=code&lang=en) · [Method and limitations](docs/index-regression.md#english) · [Reproduce offline](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip). This guided case study adds a walkthrough to v0.4.0, not a new release. Each strategy had 60 warm trials including SDK recording but excluding document loading and rendering.
 
 ### Start with the command you already use
 

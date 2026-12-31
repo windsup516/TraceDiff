@@ -57,11 +57,20 @@ jobs:
           python -c 'import json,sys; d=json.load(open(sys.argv[1]))["cases"][0]; assert d["failed"] == ["output"] and d["diagnostics"]["same_input_drift"] == ["shipping"]' "$RUNNER_TEMP/cart.json"
           python -m tracediff exec --case cart --label fixed --steps --io -- "$RUNNER_TEMP/bill" baseline
           python -m tracediff suite before fixed --fail-on missing,error,output,skipped
-      - name: Prepare the standalone viewer only
+      - name: Prepare standalone viewer and verified public case study
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: .
         run: |
-          mkdir -p ../dist/pages
-          cp ../dist/TraceDiff.html ../dist/pages/index.html
+          kit="TraceDiff-0.4.0-field-kit.zip"
+          for delay in 0 3 8; do
+            sleep "$delay"
+            if gh release download v0.4.0 -R windsup516/TraceDiff -p "$kit" -D "$RUNNER_TEMP" --clobber; then
+              break
+            fi
+          done
+          python .github/field_pages.py "$RUNNER_TEMP/$kit"
       - uses: actions/upload-pages-artifact@v5.0.1
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'windsup516/TraceDiff'
         with:
