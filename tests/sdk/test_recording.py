@@ -42,6 +42,28 @@ def test_context_dag_and_atomic_commit(tmp_path):
     assert not list(tmp_path.rglob("*.tmp"))
 
 
+def test_relative_trace_directory_survives_workload_chdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "work").mkdir()
+    with trace_run("v1", directory="records", strict=True) as run:
+        with trace_node("action") as span:
+            span.set_input(1)
+            monkeypatch.chdir(tmp_path / "work")
+            span.set_output(2)
+    assert run.path.is_file()
+    assert run.path.parent.parent == (tmp_path / "records").resolve()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_symlinked_trace_directory_is_still_rejected(tmp_path):
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(TraceError, match="invalid directory"):
+        with trace_run("v1", directory=link, strict=True):
+            pass
+
+
 def test_mutable_input_is_frozen_before_call(tmp_path):
     @trace_node("change")
     def change(x):

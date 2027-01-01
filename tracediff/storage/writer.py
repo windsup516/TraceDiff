@@ -50,7 +50,12 @@ class RunWriter:
             "version": version,
             "case_id": case_id,
         }
-        self.path = trace_dir(directory) / _folder(version) / (self.run_id + ".jsonl")
+        # Resolve before the workload starts. A traced program may change its
+        # current working directory; a relative output path must not move
+        # between start() and finish().
+        # ``absolute`` freezes the current directory without following a
+        # symlink; preflight still rejects symlinked trace roots.
+        self.path = trace_dir(directory).absolute() / _folder(version) / (self.run_id + ".jsonl")
         self.tmp = self.path.with_suffix(".tmp")
         self.lock = threading.RLock()
         self.stream = None
@@ -75,8 +80,10 @@ class RunWriter:
         """Catch bad launch options without putting a pending trace in the workload's inputs."""
         validate_meta(self._footer("ok", 0))
         parent = self.path.parent
-        if parent.is_symlink():
-            raise TraceError("INVALID_DIRECTORY")
+        # Reject a symlinked trace root or version directory. Do not walk all
+        # ancestors: macOS commonly exposes temporary directories through a
+        # system `/var` symlink, which is unrelated to the requested root.
+        self._check_symlink_path(parent)
         while not parent.exists():
             if parent.is_symlink() or parent == parent.parent:
                 raise TraceError("INVALID_DIRECTORY")
@@ -85,11 +92,17 @@ class RunWriter:
             raise TraceError("INVALID_DIRECTORY", "Choose a writable trace directory with --dir")
 
     def start(self):
+        self._check_symlink_path(self.path.parent)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink():
             raise TraceError("INVALID_DIRECTORY")
         self.stream = open(self.tmp, "xb", opener=lambda path, flags: os.open(path, flags, 0o600))
         self.start_ns = perf_counter_ns()
+
+    @staticmethod
+    def _check_symlink_path(path):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise TraceError("INVALID_DIRECTORY")
 
     def _write(self, record):
         data = (
