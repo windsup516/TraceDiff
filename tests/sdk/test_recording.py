@@ -1,5 +1,7 @@
 import asyncio
 import os
+import warnings
+from pathlib import Path
 
 import pytest
 
@@ -40,6 +42,82 @@ def test_context_dag_and_atomic_commit(tmp_path):
     assert join["depends_on"] == ["sub"] and join["tags"] == {"price": 2}
     assert result["meta"]["duration_ms"] >= root["latency_ms"]
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_relative_trace_directory_survives_workload_chdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "work").mkdir()
+    with trace_run("v1", directory="records", strict=True) as run:
+        with trace_node("action") as span:
+            span.set_input(1)
+            monkeypatch.chdir(tmp_path / "work")
+            span.set_output(2)
+    assert run.published and run.path.is_file()
+    assert run.path.parent.parent == (tmp_path / "records").resolve()
+    assert load_run(run.path)["nodes"][0]["output"] == 2
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_business_error_after_chdir_is_recorded_and_reraised(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TRACEDIFF_DIR", raising=False)
+    (tmp_path / "work").mkdir()
+    with pytest.raises(ArithmeticError, match="calculation failed"):
+        with trace_run("v1", strict=True) as run, trace_node("calculate"):
+            monkeypatch.chdir(tmp_path / "work")
+            raise ArithmeticError("calculation failed")
+    assert run.path.parent.parent == (tmp_path / ".tracediff" / "traces").resolve()
+    trace = load_run(run.path)
+    assert trace["meta"]["status"] == trace["nodes"][0]["status"] == "error"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_invalid_run_after_chdir_cleans_up_original_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "work").mkdir()
+    with pytest.raises(TraceError) as exc:
+        with trace_run("v1", directory="records", strict=True):
+            with trace_node("child", parent_id="missing"):
+                monkeypatch.chdir(tmp_path / "work")
+    assert exc.value.code == "MISSING_PARENT"
+    assert not list(tmp_path.rglob("*.jsonl"))
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize("mode", ["disabled", "best_effort", "strict"])
+def test_missing_working_directory_obeys_capture_policy(tmp_path, monkeypatch, mode):
+    @trace_node("calculate")
+    def calculate():
+        return 42
+
+    def unavailable(path):
+        raise FileNotFoundError("temporary working directory removed")
+
+    monkeypatch.chdir(tmp_path)
+    with monkeypatch.context() as m, warnings.catch_warnings(record=True) as caught:
+        # Simulate a removed working directory without breaking pytest's own cwd.
+        m.setattr(Path, "absolute", unavailable)
+        warnings.simplefilter("always")
+        if mode == "strict":
+            with pytest.raises(FileNotFoundError), trace_run("v1", strict=True):
+                pytest.fail("the workload must not start")
+        else:
+            with trace_run("v1", enabled=mode != "disabled") as run:
+                assert calculate() == 42
+            assert not run.published
+    assert len(caught) == (1 if mode == "best_effort" else 0)
+    if caught:
+        assert str(caught[0].message) == "TraceDiff skipped this run (FileNotFoundError)"
+    assert not list(tmp_path.iterdir())
+
+
+def test_symlinked_trace_directory_is_still_rejected(tmp_path):
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(TraceError, match="invalid directory"):
+        with trace_run("v1", directory=link, strict=True):
+            pass
 
 
 def test_mutable_input_is_frozen_before_call(tmp_path):

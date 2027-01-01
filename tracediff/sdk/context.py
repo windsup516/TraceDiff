@@ -30,11 +30,11 @@ class Recording:
 
     def __init__(self, writer, strict, capture, redact_keys, max_chars, enabled):
         self.writer = writer
-        self.path = writer.path
-        self.run_id = writer.run_id
+        self.path = writer.path if writer is not None else None
+        self.run_id = writer.run_id if writer is not None else None
         self.strict = strict
         self.snapshot_options = (capture, tuple(redact_keys), max_chars)
-        self.enabled = enabled
+        self.enabled = enabled and writer is not None
         self.published = False
         self.pending = 0
         self.failed = False
@@ -71,17 +71,20 @@ def trace_run(
     if isinstance(redact_keys, str):
         redact_keys = (redact_keys,)
     enabled = enabled and os.getenv("TRACEDIFF_DISABLED", "").lower() not in {"1", "true", "yes"}
-    rec = Recording(
-        RunWriter(version, case_id, directory, collector="sdk", io=capture == "full"),
-        strict,
-        capture,
-        redact_keys,
-        max_chars,
-        enabled,
-    )
-    if capture == "full":
-        rec.writer.measurement["max_chars"] = max_chars
-    if enabled:
+    try:
+        writer = RunWriter(version, case_id, directory, collector="sdk", io=capture == "full")
+    except (OSError, RuntimeError) as exc:
+        # A removed cwd or unavailable home can fail before start(). Never
+        # retry a relative path later, when it could name a different directory.
+        if enabled and strict:
+            raise
+        if enabled:
+            _warn(exc)
+        writer = None
+    rec = Recording(writer, strict, capture, redact_keys, max_chars, enabled)
+    if rec.enabled:
+        if capture == "full":
+            rec.writer.measurement["max_chars"] = max_chars
         try:
             rec.writer.start()
         except Exception as exc:

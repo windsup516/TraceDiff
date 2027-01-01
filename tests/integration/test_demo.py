@@ -90,6 +90,18 @@ def test_corrupt_and_duplicate_files_do_not_override(tmp_path):
     assert exc.value.code == "DUPLICATE_RUN_ID"
 
 
+def test_catalog_keeps_indexed_files_across_chdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRACEDIFF_DIR", "records")
+    write_demo("records")
+    catalog = Catalog()
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    assert catalog.get("demo-v1") == scenarios()[0]
+    cohort = catalog.cohort("v2", "chat-normal", 5)
+    assert [r["meta"]["run_id"] for r in cohort] == ["demo-v2", "demo-429"]
+
+
 def test_bad_jsonl_line(tmp_path):
     original = scenarios()[0]
     bad = tmp_path / "bad.jsonl"

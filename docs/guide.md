@@ -86,7 +86,7 @@ Use one of these commands in a clean directory or set a separate `--dir` for eac
 | `--io` | Record the first 8 argument/return pairs per function by default, in entry order. Omits verified `self`/`cls` method receivers only; bounded JSON snapshots, not process stdout or generator yields. Enables exception details in the trace. |
 | `--root` | Project root for discovering local imports. Defaults to script directory; must contain the script. Static scan: at most 512 local files and 8 MiB of source. |
 | `--label`, `--case` | Version defaults to a code fingerprint. Case defaults to relative entry path plus argument fingerprint, if any. Set explicit labels for matching releases or cases. Never put private data into labels. |
-| `--dir` | Record directory, then `TRACEDIFF_DIR`, then `.tracediff/traces` under the starting working directory. This is where `serve`, `list`, `suite` and `trends` look. |
+| `--dir` | Record directory, then `TRACEDIFF_DIR`, then `.tracediff/traces`. Relative paths are anchored when the command starts. A running dashboard keeps refreshing that directory even after a working directory change. |
 | `--port 0`, `--no-open` | For `watch`, `serve`, `demo` and `otel` web mode: choose a free port and/or skip browser launch. The terminal prints the URL. |
 
 **Only watch repeatable entry points.** The program runs with your normal permissions, including network calls and writes. Review its side effects first. Pausing the view does not stop reruns. The watcher polls file metadata and debounces saves. It does not watch arbitrary data files, environment changes, dynamically loaded modules or new, undiscovered files. A syntactically invalid entry is rejected; a bad save during an active session keeps the last valid records until you fix it.
@@ -166,12 +166,16 @@ if run.published:
 | `case_id` | Defaults to `default`. Use the same fixture or scenario label across releases. Not a request ID. |
 | `node_id` | Defaults to `name`. Stable across versions, unique per run. For retries, set explicit IDs such as `retry:1`. |
 | `parent_id` | Defaults to the enclosing scope. Pass `None` to start a separate root. Add other dependencies with `depends_on=["b"]`. Do not repeat the primary parent. |
-| `directory` | Overrides `TRACEDIFF_DIR`, default `.tracediff/traces`, relative to the process working directory. |
+| `directory` | Overrides `TRACEDIFF_DIR`, default `.tracediff/traces`. Relative paths are anchored when `trace_run` starts. A later `os.chdir()` does not move `run.path`. |
 | `capture` | `full` (regular SDK) or `metadata`. Explicit option takes precedence over `TRACEDIFF_CAPTURE`. |
 | `max_chars` | Per-snapshot budget, default 65,536. Supported range 64–1,000,000. Full captures record it in `measurement.max_chars`. A mismatched budget disables relative timing, not comparison of complete values. |
 | `strict` | False: capture/storage failures normally discard the run and issue a RuntimeWarning. True: surface instrumentation failures during tests. Business exceptions always take priority. |
 | `enabled` | False suppresses this run and its nested scopes. `TRACEDIFF_DISABLED=1` is a global SDK off switch, not a profiler switch. |
 | `span.mark_error(exc)` | Mark a returned failure without raising. The outer run remains successful unless an exception escapes or `run.failed=True` is set. |
+
+For SDK and CLI recording, use a real directory for the trace root and each version folder, not a symlink. System aliases higher in the path (e.g. macOS `/var`) are fine.
+
+录制时请把 `directory` 或 `--dir` 指向实际目录，记录根目录和版本子目录不能是符号链接。相对路径以本次采集或看板启动时的工作目录为准；之后切换工作目录不会改变这次记录的保存位置，也不会让已打开的看板切换数据源。
 
 Decorators bind arguments, including defaults. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. Generators need `with trace_node(...)` around consumption.
 

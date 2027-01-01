@@ -222,7 +222,7 @@ def execute(args):
         fingerprint = hashlib.sha256(b"\0".join(map(os.fsencode, argv))).hexdigest()[:16]
         case = "command-" + fingerprint
     label = "run-" + uuid.uuid4().hex[:10] if args.label is None else args.label
-    folder = trace_dir(args.dir).resolve()
+    folder = trace_dir(args.dir, for_write=True)
     catalog = Catalog(folder)
     prior = next((m for m in catalog.rows if m["case_id"] == case), None)
     mode = "exec-steps" if args.steps else "exec-" + args.stdout if args.stdout else "exec"
