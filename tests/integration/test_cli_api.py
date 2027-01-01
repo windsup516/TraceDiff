@@ -1,5 +1,6 @@
 import json
 import threading
+from contextlib import contextmanager
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -11,9 +12,9 @@ from tracediff.demo.generator import dump_run
 from tracediff.server import build_server
 
 
-@pytest.fixture
-def server():
-    with build_server(port=0, demo=True) as srv:
+@contextmanager
+def running_server(**options):
+    with build_server(port=0, **options) as srv:
         thread = threading.Thread(
             target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
         )
@@ -25,11 +26,31 @@ def server():
             thread.join(2)
 
 
+@pytest.fixture
+def server():
+    with running_server(demo=True) as url:
+        yield url
+
+
 def fetch(server, url, **kwargs):
     req = Request(server + url, **kwargs)
     with urlopen(req, timeout=5) as resp:
         assert resp.headers["Cache-Control"] == "no-store"
         return json.load(resp)
+
+
+def test_server_refreshes_original_directory_after_chdir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "work").mkdir()
+    records = tmp_path / "records"
+    with running_server(directory="records") as url:
+        assert fetch(url, "/api/runs")["runs"] == []
+        monkeypatch.chdir(tmp_path / "work")
+        write_demo(records)
+        assert fetch(url, "/api/runs")["target"] == "demo-v2"
+        assert fetch(url, "/api/runs/demo-v1") == scenarios()[0]
+        (records / "demo-v2.jsonl").unlink()
+        assert fetch(url, "/api/runs")["target"] == "demo-v1"
 
 
 def test_http_reads(server):

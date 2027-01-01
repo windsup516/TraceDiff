@@ -50,7 +50,7 @@ def watch(args):
         require_monitoring()
     index = SourceIndex(args.script, args.root)
     case = case_id(args, index)
-    directory = trace_dir(args.dir).resolve()
+    directory = trace_dir(args.dir, for_write=True)
     cmd = command(args, case, directory)
     with build_server(port=args.port, directory=directory) as srv:
         url = f"http://127.0.0.1:{srv.server_port}/"

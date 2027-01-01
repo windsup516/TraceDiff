@@ -17,10 +17,15 @@ from ..engine.validation import MAX_NODES, TraceError, validate_meta, validate_n
 from .reader import MAX_BYTES
 
 
-def trace_dir(directory=None) -> Path:
-    return Path(
-        directory if directory is not None else os.getenv("TRACEDIFF_DIR", ".tracediff/traces")
-    ).expanduser()
+def trace_dir(directory=None, *, for_write=False) -> Path:
+    # Anchor writers, catalogs and live dashboards to the starting directory.
+    # Unlike resolve(), absolute() preserves links for the writer's checks.
+    if directory is None:
+        directory = os.getenv("TRACEDIFF_DIR", ".tracediff/traces")
+    root = Path(directory).expanduser().absolute()
+    if for_write and root.is_symlink():
+        raise TraceError("INVALID_DIRECTORY")
+    return root
 
 
 def _folder(version: str) -> str:
@@ -50,12 +55,7 @@ class RunWriter:
             "version": version,
             "case_id": case_id,
         }
-        # Resolve before the workload starts. A traced program may change its
-        # current working directory; a relative output path must not move
-        # between start() and finish().
-        # ``absolute`` freezes the current directory without following a
-        # symlink; preflight still rejects symlinked trace roots.
-        self.path = trace_dir(directory).absolute() / _folder(version) / (self.run_id + ".jsonl")
+        self.path = trace_dir(directory) / _folder(version) / (self.run_id + ".jsonl")
         self.tmp = self.path.with_suffix(".tmp")
         self.lock = threading.RLock()
         self.stream = None
@@ -94,8 +94,7 @@ class RunWriter:
     def start(self):
         self._check_symlink_path(self.path.parent)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.path.parent.is_symlink():
-            raise TraceError("INVALID_DIRECTORY")
+        self._check_symlink_path(self.path.parent)
         self.stream = open(self.tmp, "xb", opener=lambda path, flags: os.open(path, flags, 0o600))
         self.start_ns = perf_counter_ns()
 

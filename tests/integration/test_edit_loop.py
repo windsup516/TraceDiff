@@ -349,3 +349,24 @@ def test_default_command_reports_a_bad_directory_without_a_traceback(tmp_path, m
 
 def test_watch_rejects_missing_project_before_opening_a_server(tmp_path):
     assert main(["watch", "--no-open", str(tmp_path / "missing.py")]) == 2
+
+
+@pytest.mark.parametrize("cmd", ["run", "exec", "watch"])
+def test_recording_rejects_symlinked_root_before_launch(tmp_path, monkeypatch, capsys, cmd):
+    from tracediff.profiling import watch
+
+    def unexpected_server(**kwargs):
+        pytest.fail("watch must check the destination before opening the server")
+
+    monkeypatch.setattr(watch, "build_server", unexpected_server)
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "records"
+    root.mkdir()
+    (tmp_path / "alias").symlink_to(root, target_is_directory=True)
+    entry = tmp_path / "work.py"
+    entry.write_text("from pathlib import Path\nPath('started').touch()\n")
+    args = ["--", sys.executable, str(entry)] if cmd == "exec" else [str(entry)]
+    assert main([cmd, "--dir", "alias", *args]) == 2
+    assert "INVALID_DIRECTORY" in capsys.readouterr().err
+    assert not (tmp_path / "started").exists()
+    assert not list(root.iterdir())

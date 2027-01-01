@@ -371,7 +371,7 @@ def _execute(args, observe, startup):
     index = SourceIndex(args.script, args.root, args.source)
     stamp = index.stamp()
     case = case_id(args, index)
-    directory = trace_dir(args.dir).resolve()
+    directory = trace_dir(args.dir, for_write=True)
     catalog = Catalog(directory)
     prior = next((m for m in catalog.rows if m["case_id"] == case), None)
     writer = RunWriter(
