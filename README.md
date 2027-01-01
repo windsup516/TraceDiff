@@ -8,6 +8,17 @@
 
 ## 你改完代码后，究竟是哪一步变慢了？
 
+已经有一条运行命令？只需给修改前后各跑一次：
+
+```bash
+python3 -m tracediff exec --case my-app --label v1 -- ./app
+# 修改程序后，仍然运行同一条命令
+python3 -m tracediff exec --case my-app --label v2 -- ./app
+python3 -m tracediff diff v1 v2 --format impact
+```
+
+需要内部函数或业务步骤时，加 `--steps` 读取程序上报的节点，或使用 Python `watch` / SDK / OTLP；TraceDiff 不会凭空猜测没有上报的内部耗时。
+
 下面是同一个本地检索程序的真实三版本对比。输入、文档和查询保持一致；只改变了依赖与缓存键。表格不是总耗时猜测，而是 TraceDiff 对每个节点的独立记录：
 
 | 业务步骤 | v1 基线 | v2 直接升级 | v2 相对 v1 | 修正缓存键后 |
@@ -207,6 +218,17 @@ flowchart LR
 Run the same command as **v1** and **v2**. TraceDiff compares the total runtime, each function or business step, call paths, inputs/outputs, and whether the changed code was actually executed. No account, database, Docker, model key, or runtime package dependency is required.
 
 ### A real three-version comparison
+
+If you already have a command, run that same command twice:
+
+```bash
+python3 -m tracediff exec --case my-app --label v1 -- ./app
+# edit the program, then run the same command again
+python3 -m tracediff exec --case my-app --label v2 -- ./app
+python3 -m tracediff diff v1 v2 --format impact
+```
+
+Add `--steps` for named internal steps, or use Python `watch`, the SDK, or OTLP. TraceDiff never invents timings for internals that were not reported.
 
 The table below comes from the same local BM25 index over 1,014 public documents. The input, documents, and queries stayed fixed; only the dependency and cache key changed.
 
