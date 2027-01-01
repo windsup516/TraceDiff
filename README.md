@@ -1,57 +1,52 @@
 <div align="center">
-  <img src="frontend/public/mark.svg" width="56" alt="TraceDiff">
-  <h1>TraceDiff</h1>
-  <p><strong>Git diff for program execution.</strong><br>
-  Git 告诉你改了什么，TraceDiff 告诉你哪些改动跑到了、结果哪里变了、时间花在哪一步。</p>
-  <p><a href="https://windsup516.github.io/TraceDiff/field/"><b>交互实测</b></a>　·　<a href="https://windsup516.github.io/TraceDiff/field/#view=map&amp;lang=en">Interactive case study</a>　·　<a href="https://windsup516.github.io/TraceDiff/?demo=cart&amp;lang=zh">原版看板</a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
+  <h1>TraceDiff｜修改前后程序的逐步耗时对比</h1>
+  <p><strong>把同一条命令分别运行在 v1 和 v2，直接看到每个函数 / 业务步骤花了多久、慢了多少、结果哪里变了。</strong></p>
+  <p>Git diff 告诉你改了哪些文件；TraceDiff 告诉你这些修改实际影响了哪一步。</p>
+  <p><a href="https://windsup516.github.io/TraceDiff/field/#view=time&amp;lang=zh"><b>先看分步骤耗时对比</b></a>　·　<a href="https://windsup516.github.io/TraceDiff/?demo=gateway&amp;lang=zh">看网关拓扑对比</a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest/download/TraceDiff.html"><b>下载离线看板</b></a>　·　<a href="https://github.com/windsup516/TraceDiff/releases/latest">Releases</a>　·　<a href="#english">English</a></p>
   <p><a href="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml"><img src="https://github.com/windsup516/TraceDiff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>　Python 3.10+　·　No runtime dependencies　·　MIT</p>
 </div>
 
-**64 条查询排名都没变，为什么耗时翻了一倍？** 对同一批 1,014 份公开文档，升级依赖后本地索引更新和查询的 P50 从 **167.45 ms** 增至 **362.20 ms**。分词耗时增加最多，最早变化的却是上游的目录元数据。
+## 你改完代码后，究竟是哪一步变慢了？
+
+下面是同一个本地检索程序的真实三版本对比。输入、文档和查询保持一致；只改变了依赖与缓存键。表格不是总耗时猜测，而是 TraceDiff 对每个节点的独立记录：
+
+| 业务步骤 | v1 基线 | v2 直接升级 | v2 相对 v1 | 修正缓存键后 |
+|---|---:|---:|---:|---:|
+| **总耗时** | **167.45 ms** | **362.20 ms** | **+194.75 ms / +116.3%** | **169.60 ms** |
+| 目录元数据 | 3.50 ms | 4.25 ms | +0.75 ms / +21.5% | 4.27 ms |
+| 缓存键计算 | 28.54 ms | 31.66 ms | +3.12 ms / +10.9% | 28.42 ms |
+| **分词重建** | **0.35 ms** | **170.57 ms** | **+170.22 ms / +48,774.2%** | **0.51 ms** |
+| 倒排索引合并 | 97.96 ms | 118.21 ms | +20.26 ms / +20.7% | 95.30 ms |
+| 64 条查询 | 9.31 ms | 9.37 ms | +0.06 ms / +0.6% | 9.20 ms |
+
+**一眼可见的结论：**不是 64 条查询变慢；是升级后的两个字段让 **9,957 个章节重新分词**，单步增加 **170.22 ms**。修正缓存键后只重建 4 节，总耗时回到 **169.60 ms**。这就是 TraceDiff 要回答的问题：**代码改动 → 哪个节点真的执行了 → 该节点耗时如何变化 → 输出和下游是否跟着变化。**
+
+[打开这组逐节点耗时瀑布与拓扑对比](https://windsup516.github.io/TraceDiff/field/#view=time&lang=zh) · [查看缓存键修正后的版本](https://windsup516.github.io/TraceDiff/field/#view=time&mode=fixed&lang=zh) · [查看执行路径与字段差异](https://windsup516.github.io/TraceDiff/field/#view=map&lang=zh)
+
+## TraceDiff 具体比较什么？
+
+| 你关心的问题 | TraceDiff 给出的证据 |
+|---|---|
+| 修改后整体慢了多少？ | v1 / v2 总耗时、Δ ms、百分比，以及 P50 / P95 趋势 |
+| **到底哪一步变慢？** | 每个函数或业务节点的耗时、调用次数、自身耗时与子调用耗时 |
+| 结果是否被改坏？ | 字段级 JSON Pointer I/O Diff、文本差异、错误栈和下游传播 |
+| 修改真的跑到了吗？ | 修改行命中、未执行分支、调用路径和拓扑新增 / 删除 |
+| 这次比较能不能信？ | 采集环境、采样完整性和不可比记录单独标记，不把证据不足当成“没变化” |
+
+**最短理解：**给 TraceDiff 两次同场景运行，它会把 `v1 → v2` 画成一张可点击的 DAG，并在节点上写出 `耗时 v1 → v2 (Δ%)`。点击节点即可看 Input / Output、调用关系、异常和源码命中；CLI / CI 可用退出码拦截回归。
+
+## 不只适用于一个订单 Demo
+
+- **已有任何命令：**在前面加 `tracediff exec --`，先比较进程耗时和退出状态；需要内部步骤时用 `--steps` 或导入 OTLP / JSON。
+- **Python：**`python3 -m tracediff watch main.py` 自动记录函数耗时与修改行命中；`--io` 才保存输入输出正文。
+- **后端 / Agent：**用 SDK 或 ASGI 采样标记业务节点，稳定 `node_id` 后即可比较路由、检索、模型、工具调用、缓存和降级分支。
+- **其他语言：**Node.js、Go、Java、Rust、C++ 等可直接比较同一命令的总耗时 / 输出；每个内部步骤通过轻量 JSONL 协议或 OTLP 上报。
+
+> **一句话：**TraceDiff 不是只告诉你“程序变慢了”，而是指出**哪一个节点从多少毫秒变成多少毫秒，以及这次修改是否真的被执行、是否改变了输出**。
 
 [![TraceDiff 实测导览：从分词回退追到目录元数据的两个新字段](docs/screenshots/index-rebuild-zh.png)](https://windsup516.github.io/TraceDiff/field/)
 
-**[点开执行路径](https://windsup516.github.io/TraceDiff/field/)** → 在「目录元数据」看 I/O，再切换缓存键。两个新增字段让 9,957 节全部重建。修正后只重建 4 节，P50 回到 **169.60 ms**。如果只按 ID 复用呢？[换一批文档](https://windsup516.github.io/TraceDiff/field/#view=gate&lang=zh&corpus=update&policy=id-only)，会漏掉 391 条过期记录。
-
-[源码命中](https://windsup516.github.io/TraceDiff/field/#view=code&lang=zh) · [60 轮耗时](https://windsup516.github.io/TraceDiff/field/#view=time&lang=zh) · [排查笔记与验证脚本](docs/index-regression.md) · [下载离线实验包](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip)
-
-> 这是用 TraceDiff v0.4.0 做的独立实验，非上游事故。实测导览提供额外的交互讲解，原版工具和导览源码都在包里。每组 60 次热缓存运行，含 SDK，不含加载和渲染。
-
-**TraceDiff 在本地对比两次运行的结果、耗时和执行路径。** 无需账号、数据库、Docker 或模型密钥。先直接跑原有命令，需要看内部步骤时再加采集。
-
-### 已经有一条运行命令？在前面加 `tracediff exec --`
-
-**[v0.4.0 跨语言订单演示](https://windsup516.github.io/TraceDiff/?demo=cart&lang=zh) · [下载快速体验包](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-starter.zip)**。解压后双击 `TraceDiff.html` 看效果，不需要安装环境。用自己的程序时，复制包里的 `TraceDiff-0.4.0.pyz`，运行 `python3 TraceDiff-0.4.0.pyz exec -- node app.js`。
-
-已有源码？在仓库根目录运行下面的 Node.js 示例，不需要安装 TraceDiff：
-
-```bash
-python3 -m tracediff exec -- node examples/steps/checkout.mjs
-```
-
-把 `node examples/steps/checkout.mjs` 换成你平常的命令，如 `java Main`、`./solver` 或 `cargo run --release`。修改程序后再跑一次，终端自动对比同一命令的上次记录。执行 `python3 -m tracediff` 打开本地看板。
-
-| 想看到什么 | 怎么接入 |
-|---|---|
-| 进程总耗时、退出状态 | `exec -- 程序 参数`，不用改代码，默认不保存输入输出正文 |
-| 文本或 JSON 结果哪里变了 | `exec --stdout text -- 程序` 或 `exec --stdout json -- 程序`，仅用于可保存的输出 |
-| 任意语言每个步骤的耗时、依赖和 I/O | [`exec --steps --io`](docs/guide.md#exec) 读取程序上报的步骤，已有 OpenTelemetry 的服务直接用 [`otel`](docs/guide.md#otel) |
-| Python 哪个函数或改动行跑到了 | `run --lines main.py` 或 `watch --hits main.py`（`--hits` 需 Python 3.12+） |
-
-**进程计时包含启动、等待和命令内的构建时间，不会凭空推断内部调用。** 同一个场景换了命令或语言？两次指定相同的 `--case`。
-
-**不装 Node.js 和 Go 也能看跨语言案例**：在本版离线看板的 DEMO 菜单中选「跨语言订单」，或直接运行 `python3 -m tracediff diff cart-node cart-go --demo`。下面是用 [Node.js](examples/steps/checkout.mjs) 和 [Go](examples/steps/checkout.go) 重新计算同一笔 100 元订单的命令：
-
-```bash
-python3 -m tracediff exec --case cart --label before --steps --io -- node examples/steps/checkout.mjs baseline
-go build -o bill examples/steps/checkout.go
-python3 -m tracediff exec --case cart --label after --steps --io -- ./bill candidate
-python3 -m tracediff suite before after --fail-on missing,error,output,skipped
-```
-
-预期最后一条命令退出 **1**：`shipping` 的 `/fee_cents` 从 0 变为 600，`invoice` 总额随之从 100 元变为 106 元。不装 Go 也能试：跳过构建，把 `./bill candidate` 换成 `node examples/steps/checkout.mjs candidate`。打开看板，点节点看字段，点「耗时瀑布」看每步耗时。
-
-**验收自己或 AI 写的代码。** Python 3.12+ 可以用 `--hits` 检查修改行是否执行，保留函数耗时，不逐行计时。采集不完整时，报告区分「已确认变化」和「证据不足」，CI 也可以拦下缺少证据的检查。
+> 这是用 TraceDiff v0.4.0 做的独立实验，非上游事故。每组 60 次热缓存运行，含 SDK，不含加载和渲染；不同节点的 P50 不能简单相加。
 
 ## 从哪里开始？
 
@@ -207,11 +202,38 @@ flowchart LR
 <a id="english"></a>
 ## English
 
-**Git diff for program execution.** Follow a calculation from changed lines to call counts, per-step costs, and differences in the final result. No account, database, Docker, model key or runtime package dependency.
+### TraceDiff — compare the time spent by every step before and after a code change
 
-**[64 rankings matched. Why did the runtime double?](https://windsup516.github.io/TraceDiff/field/#view=map&lang=en)** A change in heading metadata invalidated 9,957 cache entries in a local BM25 index. Reindexing was the largest slowdown, but an upstream node was the first to produce different output for the same recorded input. Fixing the key brought median update and retrieval time from 362.20 ms back to 169.60 ms (baseline: 167.45 ms). An ID-only shortcut [left 391 stale rows](https://windsup516.github.io/TraceDiff/field/#view=gate&lang=en&corpus=update&policy=id-only) on a newer snapshot.
+Run the same command as **v1** and **v2**. TraceDiff compares the total runtime, each function or business step, call paths, inputs/outputs, and whether the changed code was actually executed. No account, database, Docker, model key, or runtime package dependency is required.
 
-[Source-line probe](https://windsup516.github.io/TraceDiff/field/#view=code&lang=en) · [Method and limitations](docs/index-regression.md#english) · [Reproduce offline](https://github.com/windsup516/TraceDiff/releases/download/v0.4.0/TraceDiff-0.4.0-field-kit.zip). This guided case study adds a walkthrough to v0.4.0, not a new release. Each strategy had 60 warm trials including SDK recording but excluding document loading and rendering.
+### A real three-version comparison
+
+The table below comes from the same local BM25 index over 1,014 public documents. The input, documents, and queries stayed fixed; only the dependency and cache key changed.
+
+| Step | v1 baseline | v2 after upgrade | Δ v2 − v1 | after cache-key fix |
+|---|---:|---:|---:|---:|
+| **Total** | **167.45 ms** | **362.20 ms** | **+194.75 ms / +116.3%** | **169.60 ms** |
+| Metadata | 3.50 ms | 4.25 ms | +0.75 ms / +21.5% | 4.27 ms |
+| Cache-key calculation | 28.54 ms | 31.66 ms | +3.12 ms / +10.9% | 28.42 ms |
+| **Token rebuild** | **0.35 ms** | **170.57 ms** | **+170.22 ms / +48,774.2%** | **0.51 ms** |
+| Inverted-index merge | 97.96 ms | 118.21 ms | +20.26 ms / +20.7% | 95.30 ms |
+| 64 queries | 9.31 ms | 9.37 ms | +0.06 ms / +0.6% | 9.20 ms |
+
+The answer is not “the queries got slower”: two new fields caused **9,957 chapters to be tokenized again**, adding **170.22 ms** in one step. After fixing the cache key, only four chapters were rebuilt and the total returned to **169.60 ms**. That is the core loop: **code change → executed node → per-node timing delta → output and downstream impact**.
+
+[Open the per-step timing waterfall](https://windsup516.github.io/TraceDiff/field/#view=time&lang=en) · [Open the fixed-cache comparison](https://windsup516.github.io/TraceDiff/field/#view=time&mode=fixed&lang=en) · [Inspect execution paths and field diffs](https://windsup516.github.io/TraceDiff/field/#view=map&lang=en)
+
+### What TraceDiff compares
+
+- **How much slower?** Total v1/v2 time, exact Δ ms, percentage change, and P50/P95 trends.
+- **Which step changed?** Per-function or per-node latency, call count, self time, and child-call time.
+- **Did the result change?** Field-level JSON Pointer I/O diffs, text diffs, errors, and downstream propagation.
+- **Did the modified code run?** Hit lines, uncovered branches, call paths, and topology additions/removals.
+- **Can the comparison be trusted?** Capture environment, sample completeness, and incomparable records are explicit instead of being treated as “no change”.
+
+TraceDiff renders `v1 → v2` as a clickable DAG whose nodes show `time v1 → v2 (Δ%)`; click a node for input/output, call relationships, errors, and source hits. CLI/CI exit codes can gate regressions.
+
+[![TraceDiff field guide: tracing a rebuild regression back to two new metadata fields](docs/screenshots/index-rebuild-zh.png)](https://windsup516.github.io/TraceDiff/field/#view=map&lang=en)
 
 ### Start with the command you already use
 
