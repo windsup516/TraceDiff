@@ -1,4 +1,4 @@
-include README.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md Makefile TraceDiff.command
+include README.md README.zh-CN.md LICENSE CONTRIBUTING.md SECURITY.md CHANGELOG.md Makefile TraceDiff.command
 recursive-include docs *.md *.json *.png
 recursive-include examples *.py *.json *.mjs *.go
 recursive-include scripts *.py
