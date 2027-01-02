@@ -298,3 +298,109 @@ asyncio.run(main())
         assert rows["second"]["error"]["type"] == "ValueError"
         assert rows["main"]["status"] == "ok"
         assert policy["failed"] == ["error"]
+
+
+@pytest.mark.parametrize("flags", MODES)
+@pytest.mark.parametrize(
+    ("start", "invoke"),
+    [
+        ("raise SystemExit(0)", "job()"),
+        ("yield 1", "it = job()\nnext(it)\nit.close()"),
+    ],
+)
+def test_handled_cleanup_error_does_not_turn_control_flow_into_failure(
+    tmp_path, flags, start, invoke
+):
+    rows, policy = record(
+        tmp_path,
+        f"""def job():
+    try: {start}
+    finally:
+        try: raise LookupError("already handled")
+        except LookupError: pass
+{invoke}
+""",
+        flags,
+    )
+    assert rows["job"]["status"] == "ok"
+    assert "SUSPENDED" not in rows["job"].get("capture_warnings", [])
+    assert not policy["failed"]
+
+
+@pytest.mark.parametrize("flags", MODES)
+def test_real_failure_during_normal_exit_is_not_suppressed(tmp_path, flags):
+    rows, policy = record(
+        tmp_path,
+        """def job():
+    try: raise SystemExit(0)
+    finally: raise ValueError("cleanup failed")
+try: job()
+except ValueError: pass
+""",
+        flags,
+    )
+    assert rows["job"]["error"]["type"] == "ValueError"
+    assert policy["failed"] == ["error"]
+
+
+if hasattr(sys, "monitoring"):
+
+    @pytest.mark.parametrize("flags", MODES)
+    def test_nested_cleanup_does_not_enable_instruction_tracing(tmp_path, flags):
+        # On CPython 3.12 enabling opcode events even briefly can slow unrelated
+        # hot loops for the rest of the process. Check the cause, not wall time.
+        monitor = sys.monitoring
+        if any(monitor.get_tool(i) is not None for i in (3, 4)):
+            pytest.skip("requires two unclaimed tool slots")
+        monitor.use_tool_id(4, "other")
+        try:
+            rows, policy = record(
+                tmp_path,
+                """import sys
+observed = []
+def job():
+    try: raise RuntimeError("original")
+    finally:
+        try: raise KeyError("temporary")
+        except KeyError: pass
+        observed.append(sys._getframe().f_trace_opcodes)
+try: job()
+except RuntimeError: pass
+def sample(): return observed
+sample()
+""",
+                flags,
+            )
+            assert rows["job"]["error"]["type"] == "RuntimeError"
+            assert rows["sample"]["output"] == [False]
+            assert policy["failed"] == ["error"]
+            assert monitor.get_tool(4) == "other"
+            assert monitor.get_tool(3) is None and monitor.get_events(3) == 0
+        finally:
+            monitor.free_tool_id(4)
+
+    def test_nested_failure_when_monitor_slots_are_busy(tmp_path):
+        monitor = sys.monitoring
+        reserved = []
+        try:
+            for slot in (3, 4):
+                if monitor.get_tool(slot) is None:
+                    monitor.use_tool_id(slot, "other")
+                    reserved.append(slot)
+            rows, _ = record(
+                tmp_path,
+                """def job():
+    try: raise RuntimeError("original")
+    finally:
+        try: raise KeyError("temporary")
+        except KeyError: pass
+try: job()
+except RuntimeError: pass
+""",
+                (),
+            )
+            assert rows["job"]["error"]["type"] == "RuntimeError"
+            assert all(monitor.get_tool(i) == "other" for i in reserved)
+        finally:
+            for i in reserved:
+                monitor.free_tool_id(i)

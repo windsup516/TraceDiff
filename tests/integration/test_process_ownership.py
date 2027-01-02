@@ -160,13 +160,18 @@ def test_run_does_not_snapshot_in_a_forked_worker(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(sys, "monitoring"), reason="line monitoring requires Python 3.12+")
-def test_fork_releases_only_tracediff_monitor_and_does_not_reclaim_child_slot(tmp_path):
+@pytest.mark.parametrize("flags", [(), ("--hits",)])
+def test_fork_releases_only_tracediff_monitor_and_does_not_reclaim_child_slot(tmp_path, flags):
     # When the child unwinds it must not release a new tool it did not start.
     entry = tmp_path / "slots.py"
     entry.write_text(
         "import os, sys, atexit\n"
         "mon = sys.monitoring\n"
         "mon.use_tool_id(4, 'other')\n"
+        "try: raise ArithmeticError()\n"
+        "except ArithmeticError:\n"
+        "    try: raise ValueError()\n"
+        "    except ValueError: pass\n"
         "pid = os.fork()\n"
         "if not pid:\n"
         "    print(mon.get_tool(3), mon.get_tool(4), flush=True)\n"
@@ -176,7 +181,7 @@ def test_fork_releases_only_tracediff_monitor_and_does_not_reclaim_child_slot(tm
         "print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), mon.get_tool(3))\n"
         "mon.free_tool_id(4)\n"
     )
-    result = launch("-m", "tracediff", "run", "--hits", "--dir", tmp_path / "data", entry)
+    result = launch("-m", "tracediff", "run", *flags, "--dir", tmp_path / "data", entry)
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"None other\nworker\n0 TraceDiff\n", result.stderr
     assert len(list(tmp_path.rglob("*.jsonl"))) == 1

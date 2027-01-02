@@ -1,8 +1,8 @@
-"""Low-overhead line presence, not hit counts, branch coverage or timings."""
+"""Per-run monitoring: line presence and nested exception propagation."""
 
 import sys
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 
 from ..engine import TraceError
 
@@ -26,57 +26,90 @@ def require_monitoring():
     return monitor
 
 
-@contextmanager
-def line_hits():
-    monitor = require_monitoring()
-    # Tool slots 0, 1, 2 and 5 are conventionally reserved for other tools.
-    for slot in (3, 4):
+class ExecutionMonitor(ExitStack):
+    """Share one optional monitoring slot, including when --hits is enabled."""
+
+    slot = None
+    reraises = None
+
+    def _reserve(self, monitor):
+        if self.slot is not None:
+            return self.slot
+        # 0, 1, 2 and 5 are conventionally reserved for other tools.
+        for slot in (3, 4):
+            try:
+                monitor.use_tool_id(slot, "TraceDiff")
+            except ValueError:
+                continue
+            self.slot = slot
+            # ExitStack can be closed twice: a forked worker can reuse the
+            # freed slot without the inherited context freeing it again.
+            self.callback(monitor.free_tool_id, slot)
+            self.callback(_monitors.discard, self)
+            _monitors.add(self)
+            return slot
+        return None
+
+    def watch_reraises(self, callback):
+        """RERAISE is interpreter-wide, not a local event. Arm it only on demand."""
+        if self.reraises is not None:
+            return self.reraises
+        self.reraises = False
+        monitor = getattr(sys, "monitoring", None)
+        if monitor is None or not hasattr(monitor.events, "RERAISE"):
+            return False
+        slot = self._reserve(monitor)
+        if slot is None:
+            return False
+        event = monitor.events.RERAISE
         try:
-            monitor.use_tool_id(slot, "TraceDiff")
-            break
-        except ValueError:
-            continue
-    else:
-        raise TraceError(
-            "MONITORING_BUSY", "No free monitoring slot for --hits. Use --lines instead."
-        )
+            monitor.register_callback(slot, event, callback)
+            self.callback(monitor.register_callback, slot, event, None)
+            monitor.set_events(slot, event)
+        except (RuntimeError, ValueError):
+            return False
+        self.callback(monitor.set_events, slot, 0)
+        self.reraises = True
+        return True
 
-    owner = threading.get_ident()
-    active = {}
+    def line_hits(self):
+        monitor = require_monitoring()
+        slot = self._reserve(monitor)
+        if slot is None:
+            raise TraceError(
+                "MONITORING_BUSY", "No free monitoring slot for --hits. Use --lines instead."
+            )
 
-    def on_line(code, line):
-        # Monitoring events are interpreter-wide. A worker must not consume
-        # the main thread's first observation of this bytecode location.
-        if threading.get_ident() == owner:
-            if line > 0:
-                active[id(code)][1].add(line)
-            return monitor.DISABLE
+        owner = threading.get_ident()
+        active = {}
 
-    def observe(code, step):
-        # Code objects in different files can compare equal. Keep each
-        # instrumented object until cleanup rather than keying by equality.
-        if id(code) not in active:
-            if step.hit_lines is None:
-                step.hit_lines = set()
-            active[id(code)] = (code, step.hit_lines)
-            monitor.set_local_events(slot, code, monitor.events.LINE)
+        def on_line(code, line):
+            # Monitoring events are interpreter-wide. A worker must not consume
+            # the main thread's first observation of this bytecode location.
+            if threading.get_ident() == owner:
+                if line > 0:
+                    active[id(code)][1].add(line)
+                return monitor.DISABLE
 
-    def clear_lines():
-        for code, _ in active.values():
-            monitor.set_local_events(slot, code, 0)
+        def observe(code, step):
+            # Code objects in different files can compare equal. Keep each
+            # instrumented object until cleanup rather than keying by equality.
+            if id(code) not in active:
+                if step.hit_lines is None:
+                    step.hit_lines = set()
+                active[id(code)] = (code, step.hit_lines)
+                monitor.set_local_events(slot, code, monitor.events.LINE)
 
-    # Closing an ExitStack twice is safe. If the worker uses the freed slot
-    # for its own tool, unwinding this context must leave that new tool alone.
-    with ExitStack() as cleanup:
-        cleanup.callback(monitor.free_tool_id, slot)
+        def clear_lines():
+            for code, _ in active.values():
+                monitor.set_local_events(slot, code, 0)
+
         try:
             monitor.register_callback(slot, monitor.events.LINE, on_line)
         except (RuntimeError, ValueError) as exc:
             raise TraceError(
                 "HITS_UNAVAILABLE", "Cannot register the line monitor. Use --lines instead."
             ) from exc
-        cleanup.callback(monitor.register_callback, slot, monitor.events.LINE, None)
-        cleanup.callback(clear_lines)
-        cleanup.callback(_monitors.discard, cleanup)
-        _monitors.add(cleanup)
-        yield observe
+        self.callback(monitor.register_callback, slot, monitor.events.LINE, None)
+        self.callback(clear_lines)
+        return observe

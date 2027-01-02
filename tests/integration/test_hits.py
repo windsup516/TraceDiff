@@ -185,6 +185,7 @@ def test_failed_callback_registration_releases_the_reserved_slot(monkeypatch):
         events=SimpleNamespace(LINE=1),
     )
     monkeypatch.setattr(hits, "sys", SimpleNamespace(monitoring=monitor))
-    with pytest.raises(TraceError) as exc, hits.line_hits():
+    with pytest.raises(TraceError) as exc, hits.ExecutionMonitor() as monitor_state:
+        monitor_state.line_hits()
         pytest.fail("a failed registration may not execute the script")
     assert exc.value.code == "HITS_UNAVAILABLE" and released == [3]

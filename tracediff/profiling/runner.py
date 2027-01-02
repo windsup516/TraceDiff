@@ -9,7 +9,7 @@ import sys
 import time
 import traceback
 from collections import Counter
-from contextlib import nullcontext
+from threading import get_ident
 
 from ..engine import TraceError, compare
 from ..engine.measurement import DEFAULT_IO_LIMIT
@@ -21,7 +21,7 @@ from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
 from .environment import script_environment
-from .hits import line_hits, release_inherited_monitors
+from .hits import ExecutionMonitor, release_inherited_monitors
 from .sources import SourceIndex, digest
 
 MAX_INTERVALS = 128
@@ -36,13 +36,16 @@ def _detach_profiler():
     release_inherited_monitors()
 
 
-def _active_failure():
-    # Await completion raises StopIteration even in a finally block. The
-    # interpreter still knows which exception is being handled by that frame.
-    exc = sys.exc_info()[1]
+def _failure(exc):
     if is_exception_kind(exc, StopIteration, StopAsyncIteration, GeneratorExit, SystemExit):
         return None
     return exc
+
+
+def _active_failure():
+    # Await completion raises StopIteration even in a finally block. The
+    # interpreter still knows which exception is being handled by that frame.
+    return _failure(sys.exc_info()[1])
 
 
 def _ms(ns):
@@ -146,7 +149,11 @@ class Function:
 class Profiler:
     """Record main-thread Python execution. Active segments exclude yield/await suspension."""
 
-    def __init__(self, index, with_io, lines, observe=None, io_limit=DEFAULT_IO_LIMIT):
+    def __init__(
+        self, index, with_io, lines, observe=None, io_limit=DEFAULT_IO_LIMIT, *, monitor=None
+    ):
+        self.monitor = monitor
+        self.owner = get_ident()
         self.io_limit = io_limit
         self.observe = observe
         self.index = index
@@ -169,6 +176,20 @@ class Profiler:
         # retain a key for every untracked dynamic filename for the entire run.
         first = 1 if code.co_name == "<module>" else code.co_firstlineno
         return self.index.lookup.get((code.co_filename, code.co_name, first))
+
+    def _reraised(self, code, offset, exc):
+        # An interpreter-wide event also fires in workers and library frames.
+        # Never attach their failures to the caller on the tracked stack.
+        if get_ident() != self.owner or not self.stack:
+            return
+        state = self.stack[-1]
+        if state["frame"].f_code is not code:
+            return
+        start = time.perf_counter_ns()
+        try:
+            state["exception"] = self._diagnostic(_failure(exc))
+        finally:
+            self.overhead += time.perf_counter_ns() - start
 
     def __call__(self, frame, event, arg):
         if event == "call":
@@ -208,14 +229,14 @@ class Profiler:
                         state["exception"] = self._diagnostic(_active_failure())
                     else:
                         if (
-                            state["exception"] is not None
-                            and sys.exc_info()[1] is not None
+                            sys.exc_info()[1] is not None
                             and not frame.f_trace_opcodes
+                            and not (self.monitor and self.monitor.watch_reraises(self._reraised))
                         ):
-                            # The nested handler can catch a temporary failure
-                            # and resume unwinding the original without a new
-                            # exception event. Watch explicit re-raises only in
-                            # this handler, never on the ordinary call path.
+                            # A handled inner exception can give way to the
+                            # original failure (or normal exit) without another
+                            # trace event. Use opcodes only on older interpreters
+                            # or when the optional RERAISE event is unavailable.
                             frame.f_trace_opcodes = True
                             if sys.version_info[:2] == (3, 12) and sys.gettrace() is self:
                                 # 3.12 configures opcode events at settrace time.
@@ -449,8 +470,8 @@ def case_id(args, index):
 def execute(args, *, startup=None):
     original_hook = sys.excepthook
     try:
-        with line_hits() if args.hits else nullcontext() as observe:
-            return _execute(args, observe, startup)
+        with ExecutionMonitor() as monitor:
+            return _execute(args, monitor, startup)
     finally:
         sys.excepthook = original_hook
 
@@ -467,7 +488,8 @@ def _display_exception(exc, tb):
         sys.__excepthook__(type(exc), exc, tb)
 
 
-def _execute(args, observe, startup):
+def _execute(args, monitor, startup):
+    observe = monitor.line_hits() if args.hits else None
     index = SourceIndex(args.script, args.root, args.source)
     stamp = index.stamp()
     case = case_id(args, index)
@@ -485,7 +507,7 @@ def _execute(args, observe, startup):
     limit = args.io_limit or DEFAULT_IO_LIMIT
     if limit != DEFAULT_IO_LIMIT:
         writer.measurement["io_limit"] = limit
-    observer = Profiler(index, args.io, args.lines, observe, limit)
+    observer = Profiler(index, args.io, args.lines, observe, limit, monitor=monitor)
     writer.preflight()
     old_trace = sys.gettrace()
     result = 0
