@@ -19,7 +19,7 @@ from .sdk.serializer import Snapshot, capture_fields
 from .storage import load_run
 from .storage.reader import MAX_BYTES, UNSAFE_NUMBER, parse_record, parse_value
 from .storage.repository import Catalog
-from .storage.writer import RunWriter, trace_dir
+from .storage.writer import RunWriter, trace_dir, write_all
 
 MAX_STDOUT = 64 * 1024
 SUMMARY_ROWS = 40
@@ -33,7 +33,7 @@ def _run(argv, env, capture):
         try:
             if child.stdout is not None:
                 while chunk := child.stdout.read1(MAX_STDOUT):
-                    sys.stdout.buffer.write(chunk)
+                    write_all(sys.stdout.buffer, chunk)
                     sys.stdout.buffer.flush()
                     saved.extend(chunk[: MAX_STDOUT + 1 - len(saved)])
             code = child.wait()

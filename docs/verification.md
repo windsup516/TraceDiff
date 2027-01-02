@@ -73,6 +73,11 @@ Without either toolchain, open **DEMO → Cross-language checkout** or run `pyth
 
 ## Engineering checks
 
+The concurrency regression suite also checks forked SDK/profiler processes,
+copied `contextvars`, cancellation during an open span, short writes, lazy
+container inputs and asynchronous exception cleanup. It compares profiled
+stdout and exit status with native execution before accepting a trace.
+
 Install development tooling as in [CONTRIBUTING.md](../CONTRIBUTING.md). Python tests run on 3.10 through 3.14; CI uses Ubuntu and a minimum 85% Python statement coverage. The local release checks use macOS arm64. The tests cover status precedence, strict threshold edges, graph cycles and renames, JSON/text operations, capture boundaries, asynchronous isolation, script failures, same-second saves, recursive timings, repeated calls, multiple files, OTLP, API, suites, and portable builds.
 
 ```bash

@@ -314,3 +314,185 @@ def test_hard_oversize_depth_and_key_loss_are_bounded(tmp_path):
         # A non-scalar root is still demonstrably different from a number
         # when only a deep descendant is unobserved.
         assert gate(compare(a, b), "output,skipped")["failed"] == expected
+
+
+def test_snapshot_does_not_execute_application_hooks(tmp_path):
+    calls = []
+
+    class LazyList(list):
+        def __iter__(self):
+            calls.append("iter")
+            return super().__iter__()
+
+    class LazyDict(dict):
+        def items(self):
+            calls.append("items")
+            return super().items()
+
+    class CustomText(str):
+        def __len__(self):
+            calls.append("len")
+            return super().__len__()
+
+    class Proxy:
+        @property
+        def __class__(self):
+            calls.append("class")
+            return type(self)
+
+    class Meta(type):
+        def __eq__(self, other):
+            calls.append("eq")
+            return False
+
+    class Custom(metaclass=Meta):
+        pass
+
+    out = {
+        "list": LazyList([1]),
+        "dict": LazyDict(price=3),
+        "text": CustomText("note"),
+        "proxy": Proxy(),
+        "custom": Custom(),
+        "price": 3,
+    }
+    a = sdk(tmp_path, 1024, out)
+    assert not calls
+    assert a["nodes"][0]["capture_gaps"]["output"] == [
+        "/custom",
+        "/dict",
+        "/list",
+        "/proxy",
+        "/text",
+    ]
+    b = sdk(tmp_path, 1024, {**out, "price": 4})
+    assert gate(compare(a, a), "output,skipped")["failed"] == ["skipped"]
+    assert gate(compare(a, b), "output,skipped")["failed"] == ["output"]
+
+
+def test_custom_keys_and_sensitive_string_subclasses_do_not_run_hooks(tmp_path):
+    calls = []
+
+    class Text(str):
+        def casefold(self):
+            calls.append("casefold")
+            return super().casefold()
+
+        def __len__(self):
+            calls.append("len")
+            return super().__len__()
+
+    sensitive = Text("synthetic-private-echo")
+    data = {Text("key"): "v", "token": sensitive, "echo": "synthetic-private-echo"}
+    a = sdk(tmp_path, 1024, data)
+    assert not calls
+    assert "synthetic-private-echo" not in json.dumps(a)
+    assert gate(compare(a, a), "output,skipped")["failed"] == ["skipped"]
+
+
+def test_plain_containers_and_standard_mappings_stay_comparable(tmp_path):
+    from collections import Counter, OrderedDict, defaultdict
+
+    result = {
+        "counts": Counter(a=3),
+        "values": defaultdict(int, b=2),
+        "pair": (1, 2),
+        "ordered": OrderedDict(c=3),
+    }
+    trace = sdk(tmp_path, 1024, result)
+    assert trace["nodes"][0]["output"] == {**result, "pair": [1, 2]}
+    assert not gate(compare(trace, trace), "output,skipped")["failed"]
+
+
+def test_redacted_string_subclass_key_does_not_expose_echoes_or_run_user_code(tmp_path):
+    from collections import OrderedDict
+
+    calls = []
+
+    class Key(str):
+        def __hash__(self):
+            calls.append("hash")
+            return super().__hash__()
+
+        def __str__(self):
+            calls.append("str")
+            return super().__str__()
+
+        def casefold(self):
+            calls.append("casefold")
+            return super().casefold()
+
+    for obj in ({}, OrderedDict()):
+        obj[Key("api_key")] = "synthetic-echo-marker"
+        obj["echo"] = "synthetic-echo-marker"
+        calls.clear()
+        a = sdk(tmp_path, 1024, obj)
+        assert not calls
+        assert "synthetic-echo-marker" not in json.dumps(a)
+        assert gate(compare(a, a), "output,skipped")["failed"] == ["skipped"]
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_exception_recording_does_not_run_subclass_or_argument_hooks(tmp_path, marked):
+    events = []
+
+    class Meta(type):
+        def __eq__(self, other):
+            events.append("equality")
+            return False
+
+        def __getattribute__(self, key):
+            if key in ("__name__", "__mro__", "__module__"):
+                events.append(key)
+            return type.__getattribute__(self, key)
+
+    class Failure(Exception, metaclass=Meta):
+        def __str__(self):
+            events.append("str")
+            return "display"
+
+        def __getattribute__(self, key):
+            if key in ("args", "__traceback__", "__class__"):
+                events.append(key)
+            return BaseException.__getattribute__(self, key)
+
+    failure = Failure("private-raw-value")
+    with trace_run("v", directory=tmp_path, strict=True) as run:
+        try:
+            with trace_node("user") as span:
+                if marked:
+                    span.mark_error(failure)
+                else:
+                    raise failure
+        except Failure as caught:
+            assert caught is failure
+    assert not events
+    (n,) = load_run(run.path)["nodes"]
+    assert n["error"]["type"] == "Failure"
+    assert "private-raw-value" not in run.path.read_text()
+
+
+def test_overflow_omits_error_echoes_and_uncertain_strings_only(tmp_path):
+    tokens = [{"token": f"sample-{i:04d}"} for i in range(129)]
+    with trace_run("v", directory=tmp_path, strict=True) as run:
+        with trace_node("one") as span:
+            span.set_input(tokens)
+            span.set_output({"label": tokens[-1]["token"], "charge": 42})
+        with trace_node("two") as span:
+            span.set_input(tokens)
+            span.mark_error(ValueError("last: " + tokens[-1]["token"]))
+    assert "sample-" not in run.path.read_text()
+    one, two = load_run(run.path)["nodes"]
+    assert one["output"]["charge"] == 42
+    assert one["capture_gaps"]["output"] == ["/label"]
+    assert two["error"] == {"type": "ValueError", "message": "[omitted]", "stack": "[omitted]"}
+
+
+def test_short_sensitive_value_not_retained_in_exception_message(tmp_path):
+    with trace_run("v", directory=tmp_path, strict=True) as run:
+        with trace_node("one") as span:
+            span.set_input({"token": "xyz"})
+            span.mark_error(ValueError("supplied:xyz"))
+    assert "xyz" not in run.path.read_text()
+    error = load_run(run.path)["nodes"][0]["error"]
+    assert error["type"] == "ValueError"

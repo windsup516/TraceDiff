@@ -177,7 +177,7 @@ For SDK and CLI recording, use a real directory for the trace root and each vers
 
 录制时请把 `directory` 或 `--dir` 指向实际目录，记录根目录和版本子目录不能是符号链接。相对路径以本次采集或看板启动时的工作目录为准；之后切换工作目录不会改变这次记录的保存位置，也不会让已打开的看板切换数据源。
 
-Decorators bind arguments, including defaults. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. Generators need `with trace_node(...)` around consumption.
+Decorators bind arguments, including defaults. The body of a sync function or coroutine is timed, not the initial input snapshot or final decorator output snapshot. Explicit spans measure the entire context. A parent includes work done while child spans are open. Context propagation follows `contextvars`; await or join all child work before leaving the run. For thread pools use an explicit copied context per worker. A copied context that reaches a completed run is disabled without inspecting its values, while its return value and exception still propagate normally. After POSIX `fork()`, the child cannot append to or publish the inherited writer, and a child-created `trace_run` owns its own file. The automatic profiler also stops in the child, so a worker cannot create a duplicate report. Generators need `with trace_node(...)` around consumption.
 
 A first positional `self` or `cls` is omitted only when the profiler or decorator can verify a method receiver. A same-named business argument on a plain or static function is retained. Review such fields before sharing.
 

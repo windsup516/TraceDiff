@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Trustworthy concurrent capture:** SDK recordings reject inherited writers
+  after `fork()` instead of appending child rows to the parent's JSONL. Copied
+  thread/task contexts that outlive a run are discarded without inspecting
+  their values. Raw trace and stdout writes handle short writes and abort
+  cleanly on a stalled stream.
+- **Profiler fidelity:** forked workers no longer publish duplicate reports or
+  retain the parent's profiler/monitoring slot. Async cleanup, cancellation,
+  generator throws and handled exceptions preserve the business exception
+  instead of leaving stale error or `SUSPENDED` evidence.
+- **Capture safety:** custom/lazy container subclasses are not iterated by the
+  serializer; supported standard mappings remain comparable and sensitive
+  string subclasses are redacted without calling application overrides.
+
 ## 0.4.0
 
 - Run a local executable with `exec -- PROGRAM [ARG ...]`. Preserve normal streams by default; record elapsed time and exit status. Opt into bounded text/JSON stdout comparison or application-reported steps. Include Node.js and Go checkout examples. Process timings identify the launcher, not the child runtime.

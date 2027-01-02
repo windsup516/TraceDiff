@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dis
 import inspect
+import os
 import sys
 import time
 import traceback
@@ -13,16 +14,35 @@ from contextlib import nullcontext
 from ..engine import TraceError, compare
 from ..engine.measurement import DEFAULT_IO_LIMIT
 from ..engine.source_diff import uncovered
+from ..errors import error_details, exception_traceback, is_exception_kind
 from ..sdk.arguments import business_args
-from ..sdk.serializer import Snapshot
+from ..sdk.serializer import MAX_SECRETS, Snapshot
 from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
 from .environment import script_environment
-from .hits import line_hits
+from .hits import line_hits, release_inherited_monitors
 from .sources import SourceIndex, digest
 
 MAX_INTERVALS = 128
+_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR | inspect.CO_COROUTINE
+
+
+def _detach_profiler():
+    # Do not charge every call or line event for a PID lookup, or retain
+    # per-run observers in fork callbacks. Leave other tracing tools alone.
+    if type(sys.gettrace()) is Profiler:
+        sys.settrace(None)
+    release_inherited_monitors()
+
+
+def _active_failure():
+    # Await completion raises StopIteration even in a finally block. The
+    # interpreter still knows which exception is being handled by that frame.
+    exc = sys.exc_info()[1]
+    if is_exception_kind(exc, StopIteration, StopAsyncIteration, GeneratorExit, SystemExit):
+        return None
+    return exc
 
 
 def _ms(ns):
@@ -131,9 +151,11 @@ class Profiler:
         self.observe = observe
         self.index = index
         self.with_io = with_io
+        # A sampled argument can be repeated in the same error at several
+        # stack levels. Keep a bounded filter just for this run's diagnostics.
+        self.error_filter = Snapshot("full", (), 4096) if with_io else None
         self.lines = lines
         self.stats = {}
-        self.keys = {}
         self.stack = []
         # Keep only state, never strong references to suspended frames/generators.
         self.suspended = {}
@@ -143,20 +165,17 @@ class Profiler:
     def _key(self, code):
         # Different files can contain equal code objects (e.g. matching implementations).
         # co_filename is not part of code equality. Never merge them.
-        token = (code.co_filename, code.co_name, code.co_firstlineno)
-        if token not in self.keys:
-            name = code.co_name
-            self.keys[token] = self.index.lookup.get(
-                (code.co_filename, name, 1 if name == "<module>" else code.co_firstlineno)
-            )
-        return self.keys[token]
+        # The source index is already a dictionary. A second cache would
+        # retain a key for every untracked dynamic filename for the entire run.
+        first = 1 if code.co_name == "<module>" else code.co_firstlineno
+        return self.index.lookup.get((code.co_filename, code.co_name, first))
 
     def __call__(self, frame, event, arg):
         if event == "call":
             key = self._key(frame.f_code)
             if not key:
                 return None
-        elif event not in ("line", "return", "exception"):
+        elif event not in ("line", "return", "exception", "opcode"):
             return self
         start = time.perf_counter_ns()
         now = start - self.start - self.overhead
@@ -168,16 +187,64 @@ class Profiler:
                 state = self.stack[-1]
                 step = state["step"]
                 if event == "line":
+                    if state["throw_at"] is not None:
+                        # The generator entered a handler, possibly looping
+                        # back to yield None at the very same offset.
+                        state["throw_at"] = None
+                        if not self.lines:
+                            frame.f_trace_lines = False
+                            return self
                     self._tick(state, now)
-                    state["line"] = frame.f_lineno
-                    step.lines.setdefault(frame.f_lineno, [0, 0])[0] += 1
+                    line = frame.f_lineno
+                    metric = step.lines.get(line)
+                    if metric is None:
+                        metric = step.lines[line] = [0, 0]
+                    metric[0] += 1
+                    state["metric"] = metric
                 elif event == "exception":
-                    state["closing"] = isinstance(arg[1], GeneratorExit)
-                    # Control flow supersedes an earlier, handled exception too.
-                    control = isinstance(
-                        arg[1], (StopIteration, StopAsyncIteration, GeneratorExit, SystemExit)
-                    )
-                    state["exception"] = None if control else arg[1]
+                    exc = arg[1]
+                    state["closing"] = is_exception_kind(exc, GeneratorExit)
+                    if is_exception_kind(exc, StopIteration, StopAsyncIteration):
+                        state["exception"] = self._diagnostic(_active_failure())
+                    else:
+                        if (
+                            state["exception"] is not None
+                            and sys.exc_info()[1] is not None
+                            and not frame.f_trace_opcodes
+                        ):
+                            # The nested handler can catch a temporary failure
+                            # and resume unwinding the original without a new
+                            # exception event. Watch explicit re-raises only in
+                            # this handler, never on the ordinary call path.
+                            frame.f_trace_opcodes = True
+                            if sys.version_info[:2] == (3, 12) and sys.gettrace() is self:
+                                # 3.12 configures opcode events at settrace time.
+                                # Re-arm our own tracer for this frame; restarting
+                                # all monitoring events would affect other tools.
+                                sys.settrace(None)
+                                sys.settrace(self)
+                        if is_exception_kind(exc, GeneratorExit, SystemExit):
+                            state["exception"] = None
+                            return self
+                        state["exception"] = self._diagnostic(exc, arg[2])
+                        pos = frame.f_lasti
+                        if pos >= 0 and dis.opname[frame.f_code.co_code[pos]] in (
+                            "YIELD_VALUE",
+                            "YIELD_FROM",
+                            "RESUME",
+                        ):
+                            # A throw at the suspension point can unwind with
+                            # the same opcode as a successful yield.
+                            state["throw_at"] = pos
+                            frame.f_trace_lines = True
+                elif event == "opcode":
+                    code, pos = frame.f_code.co_code, frame.f_lasti
+                    # RERAISE 1 restores a saved instruction pointer after
+                    # POP_EXCEPT; the active exception has already changed.
+                    if code[pos + 1] == 0 and dis.opname[code[pos]] in ("RERAISE", "RAISE_VARARGS"):
+                        state["exception"] = self._diagnostic(_active_failure())
+                    elif sys.exc_info()[1] is None:
+                        frame.f_trace_opcodes = False
                 elif event == "return":
                     self._leave(state, frame, arg, now)
         finally:
@@ -187,19 +254,19 @@ class Profiler:
     def _tick(self, state, now):
         elapsed = now - state["last"]
         state["step"].own += elapsed
-        if state["line"] is not None:
-            state["step"].lines[state["line"]][1] += elapsed
+        if state["metric"] is not None:
+            state["metric"][1] += elapsed
         state["last"] = now
 
     def _enter(self, key, frame, now):
-        if key not in self.stats:
-            self.stats[key] = Function(self.index.symbols[key], now)
+        step = self.stats.get(key)
+        if step is None:
+            step = self.stats[key] = Function(self.index.symbols[key], now)
             if self.lines or self.observe is not None:
-                self.stats[key].line_code = frame.f_code
-        step = self.stats[key]
+                step.line_code = frame.f_code
         if self.observe is not None:
             self.observe(frame.f_code, step)
-        resumed = self.suspended.pop(id(frame), None)
+        resumed = self.suspended.pop(id(frame), None) if self.suspended else None
         if self.stack:
             parent = self.stack[-1]
             self._tick(parent, now)
@@ -207,7 +274,15 @@ class Profiler:
                 step.parents[parent["step"].symbol["id"]] += 1
         step.depth += 1
         if resumed is not None:
-            resumed.update(frame=frame, start=now, last=now, closing=False)
+            # Restoring here avoids keeping a traceback (and its suspended
+            # frame) alive between calls to send()/next().
+            resumed.update(
+                frame=frame,
+                start=now,
+                last=now,
+                closing=False,
+                exception=self._diagnostic(_active_failure()),
+            )
             self.stack.append(resumed)
             return
         step.calls += 1
@@ -230,6 +305,17 @@ class Profiler:
             values = frame.f_locals
             args = {k: values[k] for k in names if k in values}
             inputs = snap.take(business_args(args, code), "input")
+            if self.error_filter is not None and (
+                snap.known or snap.redaction_overflow or snap.omit_error_text
+            ):
+                self.error_filter.known.update(snap.known)
+                if (
+                    snap.redaction_overflow
+                    or snap.omit_error_text
+                    or len(self.error_filter.known) > MAX_SECRETS
+                ):
+                    # Omit further error text rather than evicting a known value.
+                    self.error_filter = None
             step.notices.update(snap.warnings)
             pair = [inputs, None, snap.gaps]
             step.pairs.append(pair)
@@ -241,9 +327,10 @@ class Profiler:
                 "step": step,
                 "start": now,
                 "last": now,
-                "line": None,
+                "metric": None,
                 "exception": None,
                 "closing": False,
+                "throw_at": None,
                 "elapsed": 0,
                 "ordinal": step.calls,
                 "snapshot": snap,
@@ -270,52 +357,45 @@ class Profiler:
             step.outer += span
             if len(step.intervals) < MAX_INTERVALS:
                 step.intervals.append([state["start"] // 1000, round(span / 1000)])
+        # Ordinary successful calls cannot suspend. Avoid decoding bytecode
+        # on the hottest path (e.g. a per-row transform in a data pipeline).
         exc = state["exception"]
-        opcode = ""
-        if frame.f_lasti >= 0:
-            opcode = dis.opname[frame.f_code.co_code[frame.f_lasti]]
-        # CPython 3.10 leaves f_lasti before YIELD_FROM, 3.13 at the following RESUME.
-        # Other supported CPython releases point directly at the yield instruction.
-        code = frame.f_code.co_code
-        suspended = opcode.startswith("YIELD")
-        if sys.version_info[:2] == (3, 10) and 0 <= frame.f_lasti < len(code) - 2:
-            suspended |= dis.opname[code[frame.f_lasti + 2]] == "YIELD_FROM"
-        if opcode == "RESUME" and frame.f_lasti >= 2:
-            suspended |= dis.opname[code[frame.f_lasti - 2]] == "YIELD_VALUE"
-        if suspended and not state["closing"]:
-            state["exception"] = None
-            state.pop("frame")
-            self.suspended[id(frame)] = state
-            return
+        if exc is not None or frame.f_code.co_flags & _SUSPENDABLE:
+            code, pos = frame.f_code.co_code, frame.f_lasti
+            opcode = dis.opname[code[pos]] if pos >= 0 else ""
+            # CPython 3.10 leaves f_lasti before YIELD_FROM, 3.13 at the following
+            # RESUME. Other supported releases point directly at the yield.
+            suspended = opcode.startswith("YIELD")
+            if sys.version_info[:2] == (3, 10) and 0 <= pos < len(code) - 2:
+                suspended |= dis.opname[code[pos + 2]] == "YIELD_FROM"
+            if opcode == "RESUME" and pos >= 2:
+                suspended |= dis.opname[code[pos - 2]] == "YIELD_VALUE"
+            if suspended and not state["closing"] and state["throw_at"] != pos:
+                state["exception"] = None
+                state.pop("frame")
+                self.suspended[id(frame)] = state
+                return
+            if exc is not None and not opcode.startswith("RETURN"):
+                step.failure = exc
         snap = state["snapshot"]
         if snap:
             if "GENERATOR_OUTPUT_OMITTED" not in step.notices:
                 state["pair"][1] = snap.take(arg, "output")
-                if snap.known:
+                if snap.known or snap.redaction_overflow:
                     state["pair"][0] = snap.scrub(state["pair"][0], "input")
             step.notices.update(snap.warnings)
-        if exc is not None and not opcode.startswith(("RETURN", "YIELD")):
-            self.failed(step, exc)
 
-    def failed(self, step, exc):
-        if self.with_io:
-            snap = Snapshot("full", (), 4096)
-            try:
-                message = snap.text(str(exc))[:4096]
-            except Exception:
-                message = "[unprintable]"
-            # Do not include absolute paths or Python's automatic source snippets
-            # just because the user chose to record arguments and return values.
-            frames = []
-            for frame, line in traceback.walk_tb(exc.__traceback__):
-                key = self._key(frame.f_code)
-                if key:
-                    symbol = self.index.symbols[key]
-                    frames.append(f'  File "{symbol["file"]}", line {line}, in {symbol["name"]}')
-            stack = "\n".join([*frames, f"{type(exc).__name__}: {message}"])[-32768:]
-        else:
-            message = stack = "[omitted]"
-        step.failure = {"type": type(exc).__name__, "message": message, "stack": stack}
+    def _diagnostic(self, exc, tb=None):
+        # Retaining the exception or traceback until frame exit delays object
+        # finalization inside an except block and can change program output.
+        if exc is None:
+            return None
+
+        def location(code):
+            symbol = self.index.symbols.get(self._key(code))
+            return (symbol["file"], symbol["name"]) if symbol else None
+
+        return error_details(exc, self.error_filter, location=location, stack_limit=32768, tb=tb)
 
     def record(self, writer):
         order = {k: i for i, k in enumerate(self.stats)}
@@ -356,6 +436,10 @@ class Profiler:
             writer.append(row)
 
 
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_detach_profiler)
+
+
 def case_id(args, index):
     return args.case or index.entry.relative_to(index.root).as_posix() + (
         "@" + digest(args.arguments)[:8] if args.arguments else ""
@@ -363,8 +447,24 @@ def case_id(args, index):
 
 
 def execute(args, *, startup=None):
-    with line_hits() if args.hits else nullcontext() as observe:
-        return _execute(args, observe, startup)
+    original_hook = sys.excepthook
+    try:
+        with line_hits() if args.hits else nullcontext() as observe:
+            return _execute(args, observe, startup)
+    finally:
+        sys.excepthook = original_hook
+
+
+def _display_exception(exc, tb):
+    # Use the target's hook once, just as an unhandled exception in a native
+    # script would. A failed hook should not erase the original failure.
+    try:
+        sys.excepthook(type(exc), exc, tb)
+    except BaseException as hook_error:
+        print("Error in sys.excepthook:", file=sys.stderr)
+        sys.__excepthook__(type(hook_error), hook_error, exception_traceback(hook_error))
+        print("\nOriginal exception was:", file=sys.stderr)
+        sys.__excepthook__(type(exc), exc, tb)
 
 
 def _execute(args, observe, startup):
@@ -401,18 +501,28 @@ def _execute(args, observe, startup):
                     sys.settrace(old_trace)
                     elapsed = _ms(time.perf_counter_ns() - observer.start)
         except SystemExit as exc:
-            result = exc.code if isinstance(exc.code, int) else 0 if exc.code is None else 1
-            if exc.code is not None and not isinstance(exc.code, int):
-                print(exc.code, file=sys.stderr)
+            exit_code = SystemExit.code.__get__(exc)
+            if issubclass(type(exit_code), int):
+                result = int.__int__(exit_code)
+            elif exit_code is not None:
+                result = 1
+                print(exit_code, file=sys.stderr)
         except BaseException as exc:
             if not observer.start:
                 raise
-            result = 130 if isinstance(exc, KeyboardInterrupt) else 1
-            for frame, _ in traceback.walk_tb(exc.__traceback__):
+            result = 130 if is_exception_kind(exc, KeyboardInterrupt) else 1
+            tb = exception_traceback(exc)
+            for frame, _ in traceback.walk_tb(tb):
                 key = observer._key(frame.f_code)
                 if key in observer.stats:
-                    observer.failed(observer.stats[key], exc)
-            traceback.print_exc()
+                    observer.stats[key].failure = observer._diagnostic(exc)
+            # Only the terminal should format a user-defined exception, once,
+            # as in native Python. Do not include this runner's exec() frame.
+            _display_exception(exc, tb.tb_next if tb else None)
+        # A forked worker can also unwind through this entry point. It
+        # must preserve its exit code without publishing a second report.
+        if not writer.owned_by_current_process():
+            return result
         if not observer.stats:
             raise TraceError("NO_FRAMES", "No script frames recorded")
         if index.stamp() != stamp:

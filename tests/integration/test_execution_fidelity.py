@@ -360,3 +360,51 @@ def test_native_adapter_preserves_startup_for_introspective_python(tmp_path):
     )
     assert observed.returncode == 0, observed.stderr
     assert observed.stdout == expected == b"False False None\n"
+
+
+def test_snapshot_cannot_consume_lazy_values_or_change_program_result(tmp_path):
+    entry = tmp_path / "lazy.py"
+    entry.write_text(
+        "class Queue(list):\n"
+        "    def __iter__(self):\n"
+        "        while self:\n"
+        "            yield self.pop(0)\n"
+        "def count(queue):\n"
+        "    return len(queue)\n"
+        "queue = Queue([1, 2, 3])\n"
+        "print(count(queue), sum(queue))\n"
+    )
+    out = tmp_path / "data"
+    native = subprocess.check_output([sys.executable, "-S", str(entry)], cwd=ROOT, timeout=10)
+    result = subprocess.run(
+        [sys.executable, "-S", "-m", "tracediff", "run", "--io", "--dir", str(out), str(entry)],
+        cwd=ROOT,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == native == b"3 6\n"
+    (file,) = out.rglob("*.jsonl")
+    row = next(n for n in load_run(file)["nodes"] if n["name"] == "count")
+    assert row["capture_gaps"] == {"input": ["/queue"]} and row["output"] == 3
+
+
+@pytest.mark.parametrize("caught", [False, True])
+def test_profiler_error_does_not_republish_masked_arguments(tmp_path, caught):
+    source = (
+        "def work(api_key):\n"
+        "    raise LookupError('rejected: ' + api_key)\n"
+        "def outer():\n"
+        "    work('synthetic-echo-marker')\n"
+    )
+    source += "try: outer()\nexcept LookupError: pass\n" if caught else "outer()\n"
+    trace = collect(tmp_path, source, "A", status=int(not caught))
+    rows = {r["name"]: r for r in trace["nodes"]}
+    assert rows["work"]["input"]["api_key"] == "[REDACTED]"
+    assert rows["outer"]["error"]["type"] == "LookupError"
+    assert "synthetic-echo-marker" not in json.dumps(trace)
+
+
+def test_profiler_ordinary_error_keeps_usable_diagnostic(tmp_path):
+    trace = collect(tmp_path, "def work(): raise LookupError('missing-row')\nwork()", "A", status=1)
+    assert all("missing-row" in row["error"]["message"] for row in trace["nodes"])

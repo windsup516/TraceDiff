@@ -2,9 +2,18 @@
 
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from ..engine import TraceError
+
+# At most two in-use slots. Do not register a process-wide fork hook per run:
+# a hook cannot be removed, and would retain every observed code object.
+_monitors = set()
+
+
+def release_inherited_monitors():
+    for cleanup in tuple(_monitors):
+        cleanup.close()
 
 
 def require_monitoring():
@@ -52,20 +61,22 @@ def line_hits():
             active[id(code)] = (code, step.hit_lines)
             monitor.set_local_events(slot, code, monitor.events.LINE)
 
-    try:
+    def clear_lines():
+        for code, _ in active.values():
+            monitor.set_local_events(slot, code, 0)
+
+    # Closing an ExitStack twice is safe. If the worker uses the freed slot
+    # for its own tool, unwinding this context must leave that new tool alone.
+    with ExitStack() as cleanup:
+        cleanup.callback(monitor.free_tool_id, slot)
         try:
             monitor.register_callback(slot, monitor.events.LINE, on_line)
         except (RuntimeError, ValueError) as exc:
             raise TraceError(
                 "HITS_UNAVAILABLE", "Cannot register the line monitor. Use --lines instead."
             ) from exc
-        try:
-            yield observe
-        finally:
-            try:
-                for code, _ in active.values():
-                    monitor.set_local_events(slot, code, 0)
-            finally:
-                monitor.register_callback(slot, monitor.events.LINE, None)
-    finally:
-        monitor.free_tool_id(slot)
+        cleanup.callback(monitor.register_callback, slot, monitor.events.LINE, None)
+        cleanup.callback(clear_lines)
+        cleanup.callback(_monitors.discard, cleanup)
+        _monitors.add(cleanup)
+        yield observe
