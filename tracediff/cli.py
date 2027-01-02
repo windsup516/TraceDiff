@@ -15,6 +15,18 @@ from .storage.repository import Catalog
 from .suite import DEFAULT_SUITE_GATE, format_suite, suite
 
 
+class _Script(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # Parse as one positional: a separate "script" positional consumes
+        # the first literal -- *after* the name. Only a leading -- belongs
+        # to TraceDiff (argparse already strips it on Python 3.12+).
+        if values[0] == "--":
+            values = values[1:]
+        if not values:
+            parser.error("expected a Python script")
+        namespace.script, *namespace.arguments = values
+
+
 def parser():
     root = argparse.ArgumentParser(
         prog="tracediff", description="Compare programs, outputs and step timings of two local runs"
@@ -140,7 +152,9 @@ def parser():
         ("run", "Run a Python calculation and compare with the previous run"),
         ("watch", "Rerun a trusted, repeatable Python script on save and update the dashboard"),
     ):
-        p = subs.add_parser(cmd, help=help_text)
+        # Python 3.10–3.11 check ambiguous prefixes even inside the
+        # script's argument list. Only accept full TraceDiff option names.
+        p = subs.add_parser(cmd, help=help_text, allow_abbrev=False)
         p.add_argument("--dir", help="Trace directory")
         p.add_argument(
             "--case",
@@ -176,8 +190,12 @@ def parser():
         if cmd == "watch":
             p.add_argument("--port", type=int, default=0)
             p.add_argument("--no-open", action="store_true")
-        p.add_argument("script", help="Python entry point")
-        p.add_argument("arguments", nargs=argparse.REMAINDER, help="Arguments passed to the script")
+        p.add_argument(
+            "script",
+            action=_Script,
+            nargs=argparse.PARSER,
+            help="Python entry point and its arguments",
+        )
     v = subs.add_parser("validate", help="Check one or more JSONL files")
     v.add_argument("paths", nargs="+")
     return root

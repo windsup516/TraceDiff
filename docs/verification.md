@@ -52,6 +52,26 @@ python3 -m tracediff trends v1 v1 --demo --case chat-normal --fail-on regression
 
 The Python tests compare native and profiled imports, including an adjacent `json.py`, a `PYTHONPATH=src` layout and isolated Python. They distinguish explicit line joins from cosmetic changes and verify error and missing-output policies. The frontend suite checks the actual duplicate-line traces against Python and uses seeded text and fingerprint sequences to compare ranges and tie breaking. See the [acceptance table](architecture.md#comparison-acceptance-matrix).
 
+### Argument and launch fidelity / 参数与启动行为
+
+```bash
+python3 -m pytest -q tests/profiling tests/integration/test_argument_lifetime.py \
+    tests/integration/test_execution_fidelity.py tests/integration/test_redaction_scope.py \
+    tests/integration/test_hits.py
+```
+
+Run on each supported interpreter. Tests compare native and recorded stdout,
+exit codes and a single-write marker. A controlled clock independently checks
+self time, child time, recursive calls and excluded suspension intervals.
+
+| Scenario | Required result |
+|---|---|
+| Rebind or delete a parameter, including a nested or sibling closure | The target sees the same release order as native Python. When input capture is skipped, a verified numeric drift still fails `output`. |
+| A suspended closure mutates an argument on CPython 3.10 | One process-only record, `LIFETIME_UNCERTAIN`, no captured stdout. `output,uncovered,skipped` fails for missing evidence. Other supported versions keep the function profile. |
+| Combined module switches, dash-prefixed name, extra import root, exit 7 | Keep script arguments, import the expected module, exit 7 and publish one failed run. Do not re-enable ignored environment paths. |
+| An unsampled numeric batch followed by an unrelated label | Keep the label visible. Mask forwarded synthetic markers in ordinary, cyclic and oversized containers, including markers in the middle. |
+| Both general-purpose monitoring slots busy | Explicit `--hits` reports `MONITORING_BUSY` without running the script. Only the optional exception observer may fall back. |
+
 For a native child test, run each implementation normally first, then through `exec`. The same program with the same inputs must have identical stdout. Keep build and measurement separate:
 
 ```bash

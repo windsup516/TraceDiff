@@ -408,3 +408,104 @@ def test_profiler_error_does_not_republish_masked_arguments(tmp_path, caught):
 def test_profiler_ordinary_error_keeps_usable_diagnostic(tmp_path):
     trace = collect(tmp_path, "def work(): raise LookupError('missing-row')\nwork()", "A", status=1)
     assert all("missing-row" in row["error"]["message"] for row in trace["nodes"])
+
+
+@pytest.mark.parametrize("launcher", [("-OSm", "tracediff"), ("-OSmtracediff",)])
+def test_dash_script_keeps_native_argv_and_interpreter_mode(tmp_path, launcher):
+    job = tmp_path / "-bill.py"
+    job.write_text("import sys\nprint(__debug__, sys.argv, sys.orig_argv)\n")
+    args = ["--", job.name, "-m", "tracediff", "two words"]
+    opts = {"cwd": tmp_path, "env": {**os.environ, "PYTHONPATH": str(ROOT)}, "timeout": 15}
+    native = subprocess.check_output([sys.executable, "-OS", *args], **opts)
+    proc = subprocess.run(
+        [sys.executable, *launcher, "run", "--dir", "reports", *args],
+        capture_output=True,
+        **opts,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == native
+
+
+def test_watch_relaunch_preserves_optimization_and_dash_script(tmp_path, monkeypatch):
+    from tracediff.cli import parser
+    from tracediff.profiling.watch import command
+
+    job = tmp_path / "-bill.py"
+    job.write_text("import sys\nprint(__debug__, sys.argv)\n")
+    tool = str(build(tmp_path))
+    raw = ["watch", "--label=-candidate", "--", job.name, "--case", "inner"]
+    monkeypatch.setattr(sys, "argv", [tool, *raw])
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-OS", tool, *raw])
+    launch = command(parser().parse_args(raw), "-bill.py@sample", tmp_path / "data")
+    assert launch[1:2] == ["-OS"]
+    assert launch[-4:] == ["--", job.name, "--case", "inner"]
+    result = subprocess.run(launch, cwd=tmp_path, capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == b"False ['-bill.py', '--case', 'inner']"
+    (path,) = tmp_path.rglob("*.jsonl")
+    meta = load_run(path)["meta"]
+    assert (meta["version"], meta["case_id"]) == ("-candidate", "-bill.py@sample")
+
+
+@pytest.mark.parametrize("cmd", ["run", "watch"])
+@pytest.mark.parametrize("tail", [["--"], ["--", "a b", "-v"], ["--", "--", "--case", "X"]])
+def test_script_separator_is_not_an_analyzer_option(cmd, tail):
+    from tracediff.cli import parser
+
+    for prefix in [[], ["--"]]:
+        opts = parser().parse_args([cmd, "--case", "main.py", *prefix, "main.py", *tail])
+        assert opts.script == "main.py" and opts.arguments == tail
+        assert opts.case == "main.py"
+
+
+@pytest.mark.parametrize("cmd", ["run", "watch"])
+def test_script_is_still_required(cmd):
+    from tracediff.cli import parser
+
+    for rest in ([], ["--"]):
+        with pytest.raises(SystemExit) as failure:
+            parser().parse_args([cmd, "--io", *rest])
+        assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("cmd", ["run", "watch"])
+def test_script_options_are_never_trace_flag_abbreviations(cmd):
+    from tracediff.cli import parser
+
+    tail = ["--i", "--h", "--hits", "--help", "--", "a b"]
+    args = parser().parse_args([cmd, "job.py", *tail])
+    assert args.arguments == tail
+    assert not args.io and not args.hits
+
+
+@pytest.mark.parametrize("mode", ["-E", "-I"])
+def test_suspended_closure_does_not_enable_ignored_import_paths(tmp_path, mode):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "td_ignored.py").write_text("value = 'not expected'\n")
+    entry = tmp_path / "run.py"
+    entry.write_text("""import sys
+def batch(item):
+    def release():
+        nonlocal item
+        del item
+    yield release()
+try:
+    import td_ignored
+except ImportError:
+    print(sys.flags.ignore_environment, sys.flags.isolated, list(batch(1)))
+else:
+    print('wrong path')
+""")
+    opts = {"cwd": tmp_path, "env": {**os.environ, "PYTHONPATH": str(src)}, "timeout": 15}
+    python = [sys.executable, mode, "-S"]
+    native = subprocess.check_output([*python, entry.name], **opts)
+    result = subprocess.run(
+        [*python, str(build(tmp_path)), "run", "--io", "--dir", "data", entry.name],
+        capture_output=True,
+        **opts,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == native and b"wrong path" not in native
+    (trace,) = tmp_path.rglob("*.jsonl")
+    assert load_run(trace)["meta"]["status"] == "ok"

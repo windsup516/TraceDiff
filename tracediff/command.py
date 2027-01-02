@@ -211,7 +211,7 @@ def _omitted(count):
         )
 
 
-def execute(args):
+def execute(args, *, warning=None, env=None):
     argv = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not argv or not argv[0]:
         raise TraceError("MISSING_COMMAND", "Use tracediff exec -- PROGRAM [ARG ...]")
@@ -230,18 +230,20 @@ def execute(args):
     writer.preflight()
     try:
         with TemporaryDirectory(prefix="tracediff-") if args.steps else nullcontext() as temp:
-            env = None
             if temp:
                 path = Path(temp) / "steps.jsonl"
                 path.touch(mode=0o600)
                 env = {
-                    **os.environ,
+                    **(os.environ if env is None else env),
                     "TRACEDIFF_STEPS": str(path),
                     "TRACEDIFF_STEP_IO": str(int(args.io)),
                 }
             code, us, raw = _run(argv, env, args.stdout)
             writer.start()
-            writer.append(_process(args, writer.identity, code, us, raw))
+            process = _process(args, writer.identity, code, us, raw)
+            if warning:
+                process.setdefault("capture_warnings", []).append(warning)
+            writer.append(process)
             if temp:
                 _append_steps(writer, path, us, args.io, code)
         writer.finish("error" if code else "ok", duration_ms=us / 1000)

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..engine import TraceError
 from .environment import import_roots
+from .lifetime import CACHED_LOCALS, SYNC_LOCALS, closure_hints
 
 
 def digest(value):
@@ -36,6 +37,10 @@ class SourceIndex:
         self.prepend, self.import_dirs = import_roots(self.entry, self.root)
         self.symbols = {}
         self.lookup = {}
+        # Local-only hints: a sibling closure can write a cell materialized
+        # by a read of f_locals. Never serialize names into the source index.
+        self.nonlocals = {}
+        self.needs_native = False
         self.paths = set()
         self.pending = {self.entry}
         self.total_bytes = 0
@@ -167,6 +172,21 @@ class SourceIndex:
                 visit(child, name, item)
 
         visit(tree, [], module)
+        if (SYNC_LOCALS or CACHED_LOCALS) and any(
+            isinstance(n, (ast.Nonlocal, ast.NamedExpr)) for n in ast.walk(tree)
+        ):
+            try:
+                code = compile(tree, str(path), "exec", dont_inherit=True)
+            except SyntaxError:
+                # An invalid conditional import might never execute. The
+                # entry point's compiler will report genuine syntax errors.
+                pass
+            else:
+                hints, needs_native = closure_hints(code)
+                self.needs_native |= SYNC_LOCALS and needs_native
+                for key, names in hints.items():
+                    if names and key in self.lookup:
+                        self.nonlocals[self.lookup[key]] = names
         tokens = {}
         depth = brackets = 0
         previous = None

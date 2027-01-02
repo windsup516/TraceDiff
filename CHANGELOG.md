@@ -15,7 +15,21 @@
 - **Unicode field-name handling:** explicit redaction keys retain non-Latin
   characters instead of collapsing unrelated business fields to the same
   normalized key.
-
+- **Argument lifetimes:** automatic profiling avoids stale references to
+  reassigned or deleted parameters and shared closure cells. A risky input
+  snapshot is marked `INPUT_CAPTURE_SKIPPED`; independently captured numbers
+  and timings remain usable. CPython 3.13+ can read arguments normally.
+- **CPython 3.10 fallback:** when the source index finds a nested write to a
+  suspended function's argument cell, run once without tracing. Report process
+  time, exit status and `LIFETIME_UNCERTAIN`, not fictional function results.
+  Use `--fail-on output,uncovered,skipped` to require those checks.
+- **Launch fidelity:** preserve interpreter options such as `-OSm`, literal
+  script arguments (including `--`) and dash-prefixed filenames in `run` and
+  `watch`. Use full TraceDiff option names before the script. The native
+  fallback honors an extra project root when Python allows it.
+- **Bounded transfer filtering:** mask short matches as whole fields, protect
+  text forwarded from unsampled calls and avoid hiding unrelated labels just
+  because a numeric result has more than 128 elements.
 - **Trustworthy concurrent capture:** SDK recordings reject inherited writers
   after `fork()` instead of appending child rows to the parent's JSONL. Copied
   thread/task contexts that outlive a run are discarded without inspecting

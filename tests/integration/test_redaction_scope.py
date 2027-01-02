@@ -160,3 +160,163 @@ def test_incomplete_container_tail_never_exposes_error_text(tmp_path):
         span.mark_error(ValueError("echo synthetic-marker"))
     assert "synthetic-marker" not in run.path.read_text()
     assert load_run(run.path)["nodes"][0]["error"]["message"] == "[omitted]"
+
+
+@pytest.mark.parametrize("origin", ["token", "options"])
+def test_sampled_tail_is_not_republished_by_child_or_parent(tmp_path, origin):
+    rows = collect(
+        tmp_path,
+        f"""def echo(text):
+    return {{"note": text, "qty": 30}}
+def transmit({origin}, send):
+    if send:
+        return echo({"token" if origin == "token" else 'options["token"]'})
+    return 4
+def batch():
+    transmit(None, False)
+    return transmit({'"/synthetic-marker"' if origin == "token" else '{"token":"synthetic-marker"}'}, True)
+batch()
+def real_business(value):
+    return value
+real_business("still observable")
+""",
+    )
+    assert rows["transmit"]["output"] == 4
+    assert rows["echo"]["capture_gaps"] == {"input": ["/text"], "output": ["/note"]}
+    assert rows["batch"]["output"] == {"note": "[REDACTED]", "qty": 30}
+    assert rows["real_business"]["output"] == "still observable"
+
+
+def test_numeric_tail_does_not_hide_real_labels_or_sibling_drift(tmp_path):
+    rows = collect(
+        tmp_path,
+        """def square(n): return n * n
+def describe(label): return "label: " + label
+def batch(region):
+    amount = sum(square(n) for n in range(5))
+    return {"amount": amount, "unit": "credits", "receipt": describe("checkout")}
+def independent(label): return label + " confirmed"
+batch("Beijing")
+independent("credits")
+""",
+    )
+    assert rows["square"]["profile"]["io_count"] == 1
+    assert rows["square"]["profile"]["calls"] == 5
+    assert rows["batch"]["input"] == {"region": "Beijing"}
+    assert rows["batch"]["output"] == {
+        "amount": 30,
+        "unit": "credits",
+        "receipt": "label: checkout",
+    }
+    assert rows["describe"]["input"] == {"label": "checkout"}
+    assert rows["independent"]["output"] == "credits confirmed"
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_unsampled_string_return_forwarded_outside_its_stack_stays_private(tmp_path, nested):
+    source = """def get(data): return data["token"]
+def echo(label): return label
+get({"token": "earlier-marker"})
+"""
+    if nested:
+        source += """def job(region):
+    return echo(get({"token": "synthetic-marker"}))
+job("Beijing")
+"""
+    else:
+        source += 'echo(get({"token": "synthetic-marker"}))\n'
+    rows = collect(tmp_path, source + 'def normal(s): return s\nnormal("ordinary text")\n')
+    assert rows["get"]["profile"]["io_count"] == 1
+    assert rows["echo"]["capture_gaps"] == {"input": ["/label"], "output": [""]}
+    if nested:
+        assert rows["job"]["input"] == {"region": "Beijing"}
+        assert rows["job"]["capture_gaps"] == {"output": [""]}
+    assert rows["normal"]["output"] == "ordinary text"
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "list(range(129))",
+        "tuple(range(1000))",
+        "[[0] * 16 for _ in range(90)]",
+        "{str(n): [n, False, 0.25, None] for n in range(300)}",
+    ],
+)
+def test_unsampled_numeric_containers_do_not_mask_unrelated_text(tmp_path, shape):
+    rows = collect(
+        tmp_path,
+        f"""def series(data): return data
+def render(unit): return 'total: ' + unit
+def fail(): raise LookupError("missing product")
+series(None)
+series({shape})
+render("credits")
+try: fail()
+except LookupError: pass
+""",
+    )
+    assert rows["series"]["profile"]["io_count"] == 1
+    assert rows["render"]["input"] == {"unit": "credits"}
+    assert rows["render"]["output"] == "total: credits"
+    assert rows["fail"]["error"]["message"] == "missing product"
+
+
+def test_late_forwarded_text_in_a_cyclic_container_masks_only_the_echo(tmp_path):
+    rows = collect(
+        tmp_path,
+        """def series(data): return data
+def forward(text): return {"value": text, "amount": 42}
+def label(note): return note
+series(None)
+batch = [0] * 300
+batch.extend([batch, {"token": "synthetic-marker"}])
+forward(series(batch)[-1]["token"])
+label("unrelated business label")
+""",
+    )
+    assert rows["forward"]["output"] == {"value": "[REDACTED]", "amount": 42}
+    assert rows["forward"]["capture_gaps"] == {"input": ["/text"], "output": ["/value"]}
+    assert rows["label"]["output"] == "unrelated business label"
+
+
+def test_oversize_unsampled_return_preserves_numbers_but_not_unknown_text(tmp_path):
+    rows = collect(
+        tmp_path,
+        """def build(data): return data
+def render(note): return {"note": note, "quantity": 23}
+build(None)
+render(build([0] * 20000 + ["synthetic-marker"])[-1])
+""",
+    )
+    assert rows["render"]["output"] == {"note": "[REDACTED]", "quantity": 23}
+    assert rows["render"]["capture_gaps"]["output"] == ["/note"]
+
+
+@pytest.mark.parametrize("word", ["x", "ok", "tag"])
+def test_short_mask_matches_whole_fields_but_not_unrelated_words(tmp_path, word):
+    with trace_run("v", directory=tmp_path, strict=True) as run:
+        with trace_node("source") as source:
+            source.set_input({"token": word})
+        with trace_node("target") as target:
+            target.set_output({"echo": word, "normal": "prefix-" + word + "-suffix"})
+    row = load_run(run.path)["nodes"][-1]
+    assert row["output"]["echo"] == "[REDACTED]"
+    assert row["output"]["normal"] == "prefix-" + word + "-suffix"
+    assert row["capture_gaps"] == {"output": ["/echo"]}
+
+
+@pytest.mark.parametrize("n", [301, 20001])
+def test_unobserved_middle_of_a_return_cannot_reappear_in_next_node(tmp_path, n):
+    rows = collect(
+        tmp_path,
+        f"""def build(data): return data
+def render(note): return {{"note": note, "quantity": 23}}
+build(None)
+data = [0] * {n}
+data[{n // 2}] = "synthetic-marker"
+render(build(data)[{n // 2}])
+""",
+    )
+    assert rows["render"]["output"] == {"note": "[REDACTED]", "quantity": 23}
+    assert rows["render"]["capture_gaps"]["output"] == ["/note"]

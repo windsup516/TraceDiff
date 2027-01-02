@@ -66,10 +66,13 @@ class Redactions:
         self.known = ()
 
     def remember(self, item, limit):
-        if not is_subclass_type(type(item), str) or str.__len__(item) < 4:
-            # A very short value could also mask unrelated text (or the mask).
+        if not is_subclass_type(type(item), str) or not str.__len__(item):
             self.omit_error_text = True
             return
+        if str.__len__(item) < 4:
+            # Match short values as whole fields only. Free-form exception
+            # text cannot safely distinguish a short secret from a substring.
+            self.omit_error_text = True
         if str.__len__(item) > limit:
             self.overflow = True
             return
@@ -85,11 +88,53 @@ class Redactions:
             self._chars += len(value)
             self.known = tuple(sorted((*self.known, value), key=len, reverse=True))
 
+    def guard_transfer(self, value, limit):
+        """Prevent a later sample from echoing an unobserved return.
+
+        Inspect only plain JSON containers, never arbitrary iterators. This
+        does not take a snapshot, read arguments, or retain the return object.
+        """
+        if self.overflow or value is None:
+            return
+        kind = type(value)
+        if kind is str:
+            self.remember(value, limit)
+            return
+        if kind is int or kind is bool or kind is float:
+            return
+        # The number of container entries and number of distinct masks are
+        # separate budgets. A vector of 129 numbers is not 129 secrets. If we
+        # cannot check every value, don't trust a prefix or suffix alone.
+        budget = limit
+        pending = [value]
+        seen = set()
+        while pending and not self.overflow:
+            item = pending.pop()
+            kind = type(item)
+            if kind is str:
+                self.remember(item, limit)
+                continue
+            if kind is list or kind is tuple:
+                children = item
+            elif kind is dict or kind is defaultdict or kind is OrderedDict or kind is Counter:
+                children = dict.values(item)
+            else:
+                continue
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            budget -= len(children)
+            if budget < 0:
+                self.overflow = True
+                return
+            pending.extend(children)
+
 
 class Snapshot:
     def __init__(self, mode, redact_keys, max_chars, *, portable=False, redactions=None):
         self.mode = mode
         self.portable = portable
+        self.mask_strings = False
         self.keys = _DEFAULTS | {key_name(k) for k in redact_keys}
         self.max_chars = max_chars
         self.warnings = set()
@@ -106,7 +151,9 @@ class Snapshot:
         value = _BEARER.sub(lambda m: m[1] + " " + MASK, value)
         value = _ASSIGN.sub(lambda m: m[1] + MASK, value)
         for secret in self.redactions.known:
-            if secret in value:
+            if value == secret:
+                return MASK
+            if len(secret) >= 4 and secret in value:
                 value = value.replace(secret, MASK)
         return value.encode("utf-8", "replace").decode("utf-8")
 
@@ -129,8 +176,8 @@ class Snapshot:
 
     def scrub(self, value, field=None, path=()):
         if isinstance(value, str):
-            cleaned = self.text(value)
-            if field and (cleaned != value or self.redactions.overflow):
+            cleaned = MASK if self.mask_strings else self.text(value)
+            if field and (cleaned != value or self.redactions.overflow or self.mask_strings):
                 self._missing(field, path, "REDACTED")
             return cleaned
         if isinstance(value, list):
@@ -176,6 +223,13 @@ class Snapshot:
             if kind is float and math.isfinite(value):
                 return value
             if kind is str:
+                if self.mask_strings:
+                    # A partial call can forward its return to an unrelated
+                    # sibling (e.g. from a module). Remember only bounded text
+                    # already seen in this sample, never the missing inputs.
+                    self.redactions.remember(value, self.max_chars)
+                    missing("REDACTED")
+                    return MASK
                 if len(value) > budget:
                     # Leave a small reserve for later keys and short siblings.
                     missing()

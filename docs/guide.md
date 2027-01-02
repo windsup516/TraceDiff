@@ -73,7 +73,12 @@ python3 -m tracediff run --lines examples/energy.py
 python3 -m tracediff watch --lines --source --io examples/energy.py
 ```
 
-Use one of these commands in a clean directory or set a separate `--dir` for each project. The flags belong **before** the script. Everything after it is passed to the program unchanged. For example, `python3 -m tracediff run --root . --case morning jobs/load.py --date 2026-01-01` passes `--date 2026-01-01` to `jobs/load.py`.
+Put full TraceDiff options **before** the script. Everything after its name,
+including a literal `--`, is passed to the program. For example,
+`python3 -m tracediff run --root . --case morning jobs/load.py --date 2026-01-01`
+passes `--date 2026-01-01` to `jobs/load.py`. For a filename starting with
+a dash, put a separate `--` before it: `python3 -m tracediff run -- -bill.py --raw`.
+Use a separate `--dir` for each project.
 
 | Option | Effect |
 |---|---|
@@ -92,6 +97,32 @@ Use one of these commands in a clean directory or set a separate `--dir` for eac
 **Only watch repeatable entry points.** The program runs with your normal permissions, including network calls and writes. Review its side effects first. Pausing the view does not stop reruns. The watcher polls file metadata and debounces saves. It does not watch arbitrary data files, environment changes, dynamically loaded modules or new, undiscovered files. A syntactically invalid entry is rejected; a bad save during an active session keeps the last valid records until you fix it.
 
 **Imports.** The profiler gives the target a script-style `__main__` and sets aside analyzer-loaded names shadowed by local modules (e.g. `json.py`). The script directory and project root normally come first. With Python `-I` or `-P` (3.11+), neither is prepended. Existing `PYTHONPATH` directories such as `src/` keep their order; `-E` and `-I` ignore them. Static indexing stays within the project root. Interpreter startup imports are preserved and the scoped cache is restored after execution.
+
+**Argument lifetime.** Reading Python frame locals can keep an object alive
+after a parameter is deleted or replaced. TraceDiff chooses how to collect
+evidence before recording the call:
+
+| CPython | Behavior |
+|---|---|
+| 3.10 | Use temporary instruction events around selected writes in generators, coroutines and closures. If the indexed code contains a nested write to a suspended function's argument cell, run the script **once** in a native child instead. |
+| 3.11–3.12 | Skip the input snapshot for functions that can write or delete arguments or share a mutable closure binding. A write on an untaken branch can also trigger this precaution. |
+| 3.13–3.14 | Read the current arguments through Python's write-through locals proxy. No lifetime-based input skip is needed. |
+
+`INPUT_CAPTURE_SKIPPED` and an input gap mean **unknown**, not an input of
+`None`. Timings and complete return fields can still be checked. Use
+`--fail-on input,output,skipped` if both are required. To record a stable
+projection explicitly, use a small SDK span.
+
+The 3.10 native fallback reports `LIFETIME_UNCERTAIN`, process time (including
+startup) and exit status. It forwards stdout without recording it, even with
+`--io`. It does not capture line hits, source edits or function returns.
+It uses the same working directory and interpreter flags. A separate
+`--root` is prepended to the child's `PYTHONPATH` only when Python permits
+it; `-E` and `-I` ignore that path. Use 3.11+ for function data. If a risky
+dynamic frame is detected only after execution starts, TraceDiff warns and
+marks affected samples incomplete rather than running the program twice.
+
+在 CPython 3.10 中，如果索引发现生成器或协程的参数会被内层闭包改写，TraceDiff 会直接用原生子进程执行一次，只记录进程耗时和退出状态。不会重跑，也不会把没采到的输出算作一致。需要函数级证据时建议使用 3.11 以上版本。用 `--fail-on output,uncovered,skipped` 要求输出和覆盖证据齐全；只写 `skipped` 不会主动请求这两项检查。
 
 **When to prefer `exec`.** The profiler runs inside a Python interpreter. Code inspecting `sys.modules` or `sys.gettrace()` can still see the analyzer. Custom import hooks, startup code, mutations of shared modules and other threads can affect behavior. For native interpreter startup, use `exec -- python3 main.py`; this measures the command, not individual Python lines.
 
@@ -183,21 +214,27 @@ A first positional `self` or `cls` is omitted only when the profiler or decorato
 
 **Partial evidence.** Truncation, unsupported values, cycles and masking can produce `capture_gaps`. A path like `/receipt/note` is relative to one field; `""` is the whole field. Neither a truncated prefix nor a redaction marker is treated as a real difference. A complete sibling such as `/receipt/fee` can still fail the output check. Input and output are scored separately. An older lossy record without path metadata is handled conservatively. To compare the whole result, record a bounded business projection on both sides with the same settings.
 
-**Redaction lifetime.** SDK redaction knowledge is scoped to one recording and
-is shared by its child spans, copied contexts and joined worker tasks. If a
-credential-like value is first seen under `token`, `authorization`, or a custom
-`redact_keys` name, the same value is masked if it later appears in another
-node's output or exception text. This is a conservative privacy aid, not a
-secret scanner: arbitrary free text, filenames, source snippets and already
-imported trace files are not retroactively scrubbed. Use `capture="metadata"`
-for requests whose payloads should not be captured at all.
+**Redaction lifetime.** A recording shares a bounded filter across SDK spans,
+copied contexts and joined workers. Once a string is seen under a sensitive
+key such as `token` or a custom `redact_keys` name, later echoes are masked.
+Strings shorter than four characters match only whole fields; ambiguous
+exception text is omitted. This is not a secret scanner. It cannot retroactively
+scrub published records or reliably detect secrets in arbitrary text, keys,
+filenames or source snippets. Prefer `capture="metadata"` for sensitive workloads.
 
-**Exception cleanup and performance.** On Python 3.12+, the profiler observes
-the interpreter's `RERAISE` event only after a nested cleanup exception is
-seen; it does not keep opcode tracing enabled for the rest of the process.
-Python 3.10–3.11 use the compatibility opcode path. A free monitoring slot is
-required for `--hits`; a busy slot falls back to the normal error path without
-changing the target program.
+The automatic profiler does not take extra argument snapshots after
+`--io-limit`. To avoid republishing text through another call, it filters
+strings from incomplete calls and their descendants. For unsampled returns,
+it checks up to 4,096 entries across plain containers without consuming lazy
+iterators. The filter holds at most 128 distinct strings per recording. If
+its budget is exceeded, later strings are masked conservatively; numeric
+siblings remain usable. A masked value is a gap, not an output change.
+
+**Exception cleanup.** Python 3.12+ uses an optional `RERAISE` event for
+nested failures when available. Older interpreters or a busy monitor use
+the compatibility opcode path for this event only. Explicit `--hits` never
+silently falls back: if both general-purpose slots are taken it returns
+`MONITORING_BUSY` (exit 2) before the workload starts.
 
 采集按执行完成顺序写入，分析按 ID 和依赖关系对齐。串联步骤必须主动传入 `parent_id`；同一个函数执行多次应设置稳定的业务节点名。自动捕获仅支持 JSON 值及可转换的元组，建议将对象主动映射为小型、脱敏的字典；不要把 ORM 对象、会话或文件句柄直接交给采集器。
 

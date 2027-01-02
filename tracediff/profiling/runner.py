@@ -10,22 +10,23 @@ import time
 import traceback
 from collections import Counter
 from threading import get_ident
+from types import SimpleNamespace
 
 from ..engine import TraceError, compare
 from ..engine.measurement import DEFAULT_IO_LIMIT
 from ..engine.source_diff import uncovered
 from ..errors import error_details, exception_traceback, is_exception_kind
 from ..sdk.arguments import business_args
-from ..sdk.serializer import Snapshot
+from ..sdk.serializer import Snapshot, key_name
 from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
-from .environment import script_environment
+from .environment import native_environment, python_prefix, script_arguments, script_environment
 from .hits import ExecutionMonitor, release_inherited_monitors
+from .lifetime import CACHED_LOCALS, SUSPENDABLE, SYNC_LOCALS, argument_names, lifetime_plan
 from .sources import SourceIndex, digest
 
 MAX_INTERVALS = 128
-_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR | inspect.CO_COROUTINE
 
 
 def _detach_profiler():
@@ -67,6 +68,14 @@ class Function:
         self.pairs = []
         self.failure = None
         self.notices = set()
+        self._checked_code = None
+
+    def lifetime(self, code, index):
+        # One plan per indexed step, not per frame. Avoid hashing code constants.
+        if self._checked_code is not code:
+            self._plan = lifetime_plan(code, index.nonlocals.get(self.symbol["id"], ()))
+            self._checked_code = code
+        return self._plan
 
     def emit(self, identity, parents, with_io):
         s = self.symbol
@@ -209,15 +218,21 @@ class Profiler:
                 state = self.stack[-1]
                 step = state["step"]
                 if event == "line":
-                    if state["throw_at"] is not None:
-                        # The generator entered a handler, possibly looping
-                        # back to yield None at the very same offset.
-                        state["throw_at"] = None
-                        if not self.lines:
-                            frame.f_trace_lines = False
-                            return self
-                    self._tick(state, now)
+                    # A handler can loop back to the very same yield offset.
+                    state["throw_at"] = None
                     line = frame.f_lineno
+                    sync = state["sync"]
+                    if sync is not None:
+                        # At a line boundary LINE precedes the opcode event.
+                        sync.refresh(frame, self.stack)
+                        if frame.f_lasti > sync.last:
+                            state["sync"] = None
+                        elif line in sync.lines:
+                            frame.f_trace_opcodes = True
+                    if not self.lines:
+                        frame.f_trace_lines = state["sync"] is not None
+                        return self
+                    self._tick(state, now)
                     metric = step.lines.get(line)
                     if metric is None:
                         metric = step.lines[line] = [0, 0]
@@ -231,13 +246,14 @@ class Profiler:
                     else:
                         if (
                             sys.exc_info()[1] is not None
-                            and not frame.f_trace_opcodes
+                            and not state.get("watch_exceptions")
                             and not (self.monitor and self.monitor.watch_reraises(self._reraised))
                         ):
                             # A handled inner exception can give way to the
                             # original failure (or normal exit) without another
                             # trace event. Use opcodes only on older interpreters
                             # or when the optional RERAISE event is unavailable.
+                            state["watch_exceptions"] = True
                             frame.f_trace_opcodes = True
                             if sys.version_info[:2] == (3, 12) and sys.gettrace() is self:
                                 # 3.12 configures opcode events at settrace time.
@@ -261,12 +277,17 @@ class Profiler:
                             frame.f_trace_lines = True
                 elif event == "opcode":
                     code, pos = frame.f_code.co_code, frame.f_lasti
+                    sync = state["sync"]
+                    if sync is not None:
+                        sync.refresh(frame, self.stack)
                     # RERAISE 1 restores a saved instruction pointer after
                     # POP_EXCEPT; the active exception has already changed.
                     if code[pos + 1] == 0 and dis.opname[code[pos]] in ("RERAISE", "RAISE_VARARGS"):
                         state["exception"] = self._diagnostic(_active_failure())
-                    elif sys.exc_info()[1] is None:
-                        frame.f_trace_opcodes = False
+                    elif not state.get("watch_exceptions") or sys.exc_info()[1] is None:
+                        state.pop("watch_exceptions", None)
+                        if sync is None or pos > sync.lines.get(frame.f_lineno, -1):
+                            frame.f_trace_opcodes = False
                 elif event == "return":
                     self._leave(state, frame, arg, now)
         finally:
@@ -305,6 +326,10 @@ class Profiler:
                 closing=False,
                 exception=self._diagnostic(_active_failure()),
             )
+            if resumed["sync"] is not None:
+                frame.f_trace_lines = True
+            if self.stack and self.stack[-1]["private"]:
+                resumed["private"] = True
             self.stack.append(resumed)
             return
         step.calls += 1
@@ -312,28 +337,56 @@ class Profiler:
             step.call_us.append(0)
         snap = None
         pair = None
+        private = bool(self.stack and self.stack[-1]["private"])
+        sync = None
+        if SYNC_LOCALS and (frame.f_code.co_flags & SUSPENDABLE or frame.f_code.co_freevars):
+            # CPython 3.10 synchronizes locals even without --io.
+            plan = step.lifetime(frame.f_code, self.index)
+            sync = plan.sync(frame, step.notices)
+            if sync is not None:
+                frame.f_trace_lines = True
         # Module/class frames may return an implicit None or a __class__
         # cell. Neither is a captured business result.
         if self.with_io and step.symbol["scope"] == "function" and step.calls <= self.io_limit:
             code = frame.f_code
-            n = (
-                code.co_argcount
-                + code.co_kwonlyargcount
-                + bool(code.co_flags & 4)
-                + bool(code.co_flags & 8)
-            )
-            names = code.co_varnames[:n]
+            names = argument_names(code)
             snap = Snapshot("full", (), 4096, redactions=self.error_filter.redactions)
-            values = frame.f_locals
-            args = {k: values[k] for k in names if k in values}
-            inputs = snap.take(business_args(args, code), "input")
+            snap.mask_strings = private
+            if not names:
+                # f_locals would also materialize unrelated closure cells.
+                inputs = {}
+            elif sync is not None or (CACHED_LOCALS and step.lifetime(code, self.index).skip):
+                inputs = None
+                snap.gaps["input"] = [""]
+                snap.warnings.add("INPUT_CAPTURE_SKIPPED")
+                self.sample_limited = True
+                # An unseen mapping can contain a nested credential. Mask
+                # strings along this call chain, not independent calls.
+                private = True
+                # A named credential can also escape the entire call tree.
+                if code.co_flags & inspect.CO_VARKEYWORDS or any(
+                    key_name(name) in snap.keys for name in names
+                ):
+                    snap.redactions.overflow = True
+            else:
+                values = frame.f_locals
+                args = {k: values[k] for k in names if k in values}
+                inputs = snap.take(business_args(args, code), "input")
             step.notices.update(snap.warnings)
+            if "LIFETIME_UNCERTAIN" in step.notices:
+                # CPython 3.10 can defer a finalizer when a suspended frame's
+                # nested closure deletes a cell. Preserve the observed values
+                # for inspection, but never present them as complete evidence.
+                snap.gaps["input"] = [""]
             pair = [inputs, None, snap.gaps]
             step.pairs.append(pair)
             if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR):
                 step.notices.add("GENERATOR_OUTPUT_OMITTED")
         elif self.with_io and step.symbol["scope"] == "function":
             self.sample_limited = True
+            # Never inspect arguments past --io-limit. Descendants can
+            # still forward them under an unrelated field name.
+            private = True
         self.stack.append(
             {
                 "frame": frame,
@@ -343,6 +396,8 @@ class Profiler:
                 "metric": None,
                 "exception": None,
                 "closing": False,
+                "sync": sync,
+                "private": private,
                 "throw_at": None,
                 "elapsed": 0,
                 "ordinal": step.calls,
@@ -356,6 +411,11 @@ class Profiler:
         self.stack.pop()
         if self.stack:
             self.stack[-1]["last"] = now
+        if state["private"] and (state["snapshot"] is None or frame.f_code.co_flags & SUSPENDABLE):
+            # A return or yield can cross a module boundary, with no active
+            # parent function. Track only potentially forwarded text. Do not
+            # mark an entire caller private merely for summing a numeric tail.
+            self.error_filter.redactions.guard_transfer(arg, self.error_filter.max_chars)
         step = state["step"]
         step.depth -= 1
         span = now - state["start"]
@@ -373,7 +433,7 @@ class Profiler:
         # Ordinary successful calls cannot suspend. Avoid decoding bytecode
         # on the hottest path (e.g. a per-row transform in a data pipeline).
         exc = state["exception"]
-        if exc is not None or frame.f_code.co_flags & _SUSPENDABLE:
+        if exc is not None or frame.f_code.co_flags & SUSPENDABLE:
             code, pos = frame.f_code.co_code, frame.f_lasti
             opcode = dis.opname[code[pos]] if pos >= 0 else ""
             # CPython 3.10 leaves f_lasti before YIELD_FROM, 3.13 at the following
@@ -390,10 +450,16 @@ class Profiler:
                 return
             if exc is not None and not opcode.startswith("RETURN"):
                 step.failure = exc
+                if state["private"] and self.stack and self.stack[-1]["snapshot"] is not None:
+                    # A caller might turn an omitted exception into a result.
+                    self.stack[-1]["private"] = True
         snap = state["snapshot"]
         if snap:
             if "GENERATOR_OUTPUT_OMITTED" not in step.notices:
+                snap.mask_strings = state["private"]
                 state["pair"][1] = snap.take(arg, "output")
+                if "LIFETIME_UNCERTAIN" in step.notices:
+                    snap.gaps["output"] = [""]
                 if snap.redactions.known or snap.redactions.overflow:
                     state["pair"][0] = snap.scrub(state["pair"][0], "input")
             step.notices.update(snap.warnings)
@@ -407,11 +473,14 @@ class Profiler:
         if self.sample_limited:
             # An unsampled call's arguments are unknown. Do not read them or
             # reintroduce them through a descendant or propagating traceback.
-            if any(state["ordinal"] > self.io_limit for state in self.stack):
+            def incomplete(step):
+                return step.calls > self.io_limit or "INPUT_CAPTURE_SKIPPED" in step.notices
+
+            if any(state["private"] or state["ordinal"] > self.io_limit for state in self.stack):
                 return error_details(exc, None)
             for frame, _ in traceback.walk_tb(tb if tb is not None else exception_traceback(exc)):
                 step = self.stats.get(self._key(frame.f_code))
-                if step is not None and step.calls > self.io_limit:
+                if step is not None and incomplete(step):
                     return error_details(exc, None)
 
         def location(code):
@@ -495,6 +564,31 @@ def _execute(args, monitor, startup):
     index = SourceIndex(args.script, args.root, args.source)
     stamp = index.stamp()
     case = case_id(args, index)
+    if index.needs_native:
+        # On 3.10, settrace itself pins an argument cell changed by an inner
+        # closure. Choose the native interpreter *before* the first side effect.
+        # Never rerun a workload or silently promote --io to stdout capture.
+        from ..command import execute as run_command
+
+        print(
+            "LIFETIME_UNCERTAIN: CPython 3.10 can delay finalizers in suspended closures. "
+            "Recording only process time and exit status. Use Python 3.11+ for function data.",
+            file=sys.stderr,
+        )
+        command = [sys.executable, *python_prefix(startup)[1:], *script_arguments(args)]
+        return run_command(
+            SimpleNamespace(
+                command=command,
+                case=case,
+                label=args.label or index.version,
+                dir=args.dir,
+                io=False,
+                steps=False,
+                stdout=None,
+            ),
+            warning="LIFETIME_UNCERTAIN",
+            env=native_environment(index),
+        )
     directory = trace_dir(args.dir, for_write=True)
     catalog = Catalog(directory)
     prior = next((m for m in catalog.rows if m["case_id"] == case), None)
@@ -575,6 +669,13 @@ def report_execution(current, catalog, prior, path):
             f"{n['name'][:32]:32} {p['calls']:7d} {n['latency_ms']:13.3f} {p['self_ms']:13.3f} {p['mean_ms']:13.3f}"
         )
     sampled = [n for n in current["nodes"] if "SAMPLED_IO" in n.get("capture_warnings", ())]
+    limited = [
+        n for n in current["nodes"] if "INPUT_CAPTURE_SKIPPED" in n.get("capture_warnings", ())
+    ]
+    if limited:
+        say("Input not recorded to preserve argument lifetime:", len(limited), "function(s).")
+    if any("LIFETIME_UNCERTAIN" in n.get("capture_warnings", ()) for n in current["nodes"]):
+        say("Python 3.10 may delay finalizers in suspended closures. Verify with exec.")
     if sampled:
         say(
             "Partial I/O:",
