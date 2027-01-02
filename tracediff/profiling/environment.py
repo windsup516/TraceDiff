@@ -82,6 +82,67 @@ def _affected_modules(local, preloaded):
     return affected
 
 
+def python_prefix(startup):
+    """Keep interpreter flags, never replay a CLI launcher or its arguments."""
+    end = len(sys.orig_argv) - len(sys.argv) + 1
+    if not startup or end < 2 or sys.orig_argv[end:] != sys.argv[1:]:
+        # An embedded caller may have replaced argv. Preserve import restrictions
+        # without replaying arbitrary options from its host application.
+        prefix = [sys.executable]
+        if sys.flags.isolated:
+            prefix.append("-I")
+        else:
+            if sys.flags.ignore_environment:
+                prefix.append("-E")
+            if getattr(sys.flags, "safe_path", False):
+                prefix.append("-P")
+        if sys.flags.no_site:
+            prefix.append("-S")
+        return prefix
+
+    prefix = sys.orig_argv[:1]
+    options = iter(sys.orig_argv[1:end])
+    for token in options:
+        if not token.startswith("-") or token in ("--", "-"):
+            break  # console script or zipapp
+        if token == "--check-hash-based-pycs":
+            prefix.extend((token, next(options)))
+            continue
+        for pos, flag in enumerate(token[1:], 1):
+            if flag in "mc":
+                # -Sm tracediff and -Smtracediff both leave -S. A runpy
+                # launcher supplied via -c is not part of the workload either.
+                if pos > 1:
+                    prefix.append(token[:pos])
+                return prefix
+            if flag in "WX":
+                # A warning filter or -X value can itself contain m or c.
+                prefix.append(token)
+                if pos == len(token) - 1:
+                    prefix.append(next(options))
+                break
+        else:
+            prefix.append(token)
+    return prefix
+
+
+def script_arguments(args):
+    """Preserve argv[0] exactly, including a dash-prefixed filename."""
+    boundary = ["--"] if args.script.startswith("-") else []
+    return [*boundary, args.script, *args.arguments]
+
+
+def native_environment(index):
+    """The interpreter already adds the script directory, not an extra --root."""
+    if len(index.prepend) < 2 or sys.flags.ignore_environment:
+        return None
+    path = str(index.root)
+    existing = os.getenv("PYTHONPATH")
+    if existing:
+        path += os.pathsep + existing
+    return {**os.environ, "PYTHONPATH": path}
+
+
 @contextmanager
 def script_environment(index, args, prefix, startup):
     """Temporarily release shadowed names, not the whole interpreter cache.
@@ -98,10 +159,7 @@ def script_environment(index, args, prefix, startup):
         name: value for name, value in sys.modules.copy().items() if name.partition(".")[0] in local
     }
     old = sys.argv, sys.orig_argv, sys.path, sys.pycache_prefix, sys.dont_write_bytecode
-    # Keep flags such as -B or -S, not the analyzer launch or capture options.
-    python = sys.orig_argv[: -len(sys.argv)] if startup else [sys.executable]
-    if python[-1:] == ["-m"]:
-        python.pop()
+    python = python_prefix(startup)
     filename = str(index.entry)
     # Compile before changing imports. No runpy / pkgutil imports should occur
     # in the target path. A script is not a package and has no module spec.
@@ -123,7 +181,7 @@ def script_environment(index, args, prefix, startup):
             del sys.modules[name]
         sys.modules["__main__"] = script
         sys.argv = [args.script, *args.arguments]
-        sys.orig_argv = [*python, *sys.argv]
+        sys.orig_argv = [*python, *script_arguments(args)]
         sys.path = [*map(str, index.prepend), *path]
         # Ignore same-second same-length edits hidden by timestamp bytecode.
         sys.dont_write_bytecode = True

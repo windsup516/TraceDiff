@@ -631,6 +631,23 @@ def test_ambiguous_missing_payload_is_not_hidden_by_an_unrelated_match(tmp_path)
     assert gate(result, "output,skipped")["skipped"] == ["output"]
 
 
+@pytest.mark.parametrize("helper_ms,expected", [(5, []), (20, ["latency"])])
+def test_unscored_retries_do_not_pass_a_strict_latency_gate(tmp_path, capsys, helper_ms, expected):
+    a = [lookup(1, "retry", 1), lookup(2, "retry", 1), lookup(3, "ok", 1, key="helper")]
+    b = [
+        lookup(4, "retry", 1, ms=30),
+        lookup(5, "retry", 1),
+        lookup(6, "ok", 1, key="helper", ms=helper_ms),
+    ]
+    before, after = write(tmp_path / "a.json", export(*a)), write(tmp_path / "b.json", export(*b))
+    args = ["otel", str(before), str(after), "--io", "--format", "impact"]
+    assert main([*args, "--fail-on", "latency,skipped"]) == bool(expected)
+    result = json.loads(capsys.readouterr().out)
+    assert result["summary"]["ambiguous"] == 2
+    assert result["gate"]["skipped"] == []
+    assert result["gate"]["failed"] == expected
+
+
 def test_strict_missing_evidence_identifies_the_node_not_its_payload(tmp_path, capsys):
     complete = [lookup(1, "private-a", 30, key="helper"), lookup(2, "private-b", 1, key="route")]
     a = write(tmp_path / "a.json", export(*complete))

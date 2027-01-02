@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import os
-import traceback
 import warnings
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from time import perf_counter_ns
 
 from ..engine.validation import TraceError
+from ..errors import error_details, is_exception_kind
 from ..storage.writer import RunWriter
-from .serializer import Snapshot
+from .serializer import Redactions, Snapshot
 
 _current = ContextVar("tracediff_run", default=None)
 _parent = ContextVar("tracediff_parent", default=None)
@@ -34,13 +34,55 @@ class Recording:
         self.run_id = writer.run_id if writer is not None else None
         self.strict = strict
         self.snapshot_options = (capture, tuple(redact_keys), max_chars)
-        self.enabled = enabled and writer is not None
+        self._enabled = enabled and writer is not None
+        self._redactions = Redactions(writer.lock if self._enabled else None)
         self.published = False
         self.pending = 0
         self.failed = False
 
+    @property
+    def enabled(self):
+        # An inherited context stays disabled, rather than falling back to
+        # implicit recording (which could enable full I/O in a worker).
+        if self._enabled and not self.writer.owned_by_current_process():
+            self._enabled = False
+            self.pending = 0
+            self._redactions.clear()
+            self.writer.abort()
+        return self._enabled
+
+    def begin_node(self, version):
+        if not self.enabled:
+            return False
+        with self.writer.lock:
+            # A copied context may have waited while the owner closed the run.
+            if not self._enabled:
+                return False
+            if version is not None and self.writer.identity["version"] != version:
+                self.fail(TraceError("MIXED_VERSION"))
+                return False
+            self.pending += 1
+            return True
+
+    def finish(self, failed):
+        if not self.enabled:
+            return
+        with self.writer.lock:
+            if not self._enabled:
+                return
+            self._enabled = False
+            self._redactions.clear()
+            try:
+                if self.pending:
+                    raise TraceError("UNFINISHED_NODES")
+                self.writer.finish("error" if failed or self.failed else "ok")
+                self.published = True
+            except Exception as exc:
+                self.fail(exc, failed)
+
     def fail(self, exc, business_error=False):
-        self.enabled = False
+        self._enabled = False
+        self._redactions.clear()
         with suppress(Exception):
             self.writer.abort()
         if self.strict and not business_error:
@@ -98,22 +140,14 @@ def trace_run(
     finally:
         _parent.reset(parent_token)
         _current.reset(run_token)
-        if rec.enabled:
-            try:
-                with rec.writer.lock:
-                    if rec.pending:
-                        raise TraceError("UNFINISHED_NODES")
-                    rec.writer.finish("error" if failed or rec.failed else "ok")
-                    rec.published = True
-                    rec.enabled = False
-            except Exception as exc:
-                rec.fail(exc, failed)
+        rec.finish(failed)
 
 
 class Span:
     """Capture snapshots at set_input/set_output, not after the caller mutates them."""
 
-    def __init__(self, snapshot=None):
+    def __init__(self, snapshot=None, *, recording=None):
+        self._recording = recording
         self.snapshot = snapshot
         self._returned_ns = None
         self._marked_error = None
@@ -122,12 +156,13 @@ class Span:
 
     def mark_error(self, exc: BaseException):
         """Record a returned failure without raising or changing control flow."""
-        if not isinstance(exc, BaseException):
+        if not is_exception_kind(exc, BaseException):
             raise TypeError("mark_error expects an exception instance")
-        self._marked_error = exc
+        if self.snapshot and (self._recording is None or self._recording.enabled):
+            self._marked_error = exc
 
     def set_input(self, value):
-        if self.snapshot:
+        if self.snapshot and (self._recording is None or self._recording.enabled):
             self.input = self.snapshot.take(value, "input")
         return value
 
@@ -137,29 +172,9 @@ class Span:
         self.set_output(value)
 
     def set_output(self, value):
-        if self.snapshot:
+        if self.snapshot and (self._recording is None or self._recording.enabled):
             self.output = self.snapshot.take(value, "output")
         return value
-
-
-def _error(exc, snap):
-    if exc is None:
-        return None
-    if snap.mode == "metadata":
-        message = stack = "[omitted]"
-    else:
-        try:
-            message = snap.text(str(exc))
-            stack = snap.text(
-                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-            )
-            if max(len(message), len(stack)) > snap.max_chars:
-                snap.warnings.add("TRUNCATED")
-                message = message[: snap.max_chars]
-                stack = stack[-snap.max_chars :]
-        except Exception:
-            message = stack = "[unavailable]"
-    return {"type": type(exc).__name__, "message": message, "stack": stack}
 
 
 @contextmanager
@@ -170,15 +185,11 @@ def node_context(spec, inputs=None):
             with node_context(spec, inputs) as span:
                 yield span
         return
-    if rec.enabled and spec.version is not None and rec.writer.identity["version"] != spec.version:
-        rec.fail(TraceError("MIXED_VERSION"))
-    if not rec.enabled:
+    if not rec.begin_node(spec.version):
         yield Span()
         return
-    with rec.writer.lock:
-        rec.pending += 1
-    snap = Snapshot(*rec.snapshot_options)
-    span = Span(snap)
+    snap = Snapshot(*rec.snapshot_options, redactions=rec._redactions)
+    span = Span(snap, recording=rec)
     span.set_input(inputs)
     tags = snap.take(spec.tags)
     parent = _parent.get() if spec.parent_id is AUTO else spec.parent_id
@@ -193,37 +204,53 @@ def node_context(spec, inputs=None):
     finally:
         stop = span._returned_ns or perf_counter_ns()
         _parent.reset(token)
-        try:
-            failure = error if error is not None else span._marked_error
-            details = _error(failure, snap)
-            record = {
-                **rec.writer.identity,
-                "type": "node",
-                "name": spec.name,
-                "node_id": spec.node_id,
-                "parent_id": parent,
-                "depends_on": list(spec.depends_on),
-                "start_us": (start - rec.writer.start_ns) // 1000,
-                "latency_ms": (stop - start) // 1000 / 1000,
-                "status": "error" if failure is not None else "ok",
-                "error": details,
-                "input": snap.scrub(span.input, "input"),
-                "output": None if failure is not None else snap.scrub(span.output, "output"),
-                "tags": snap.scrub(tags) if isinstance(tags, dict) else {},
-            }
-            if snap.warnings:
-                record["capture_warnings"] = sorted(snap.warnings)
-                if snap.mode == "full":
-                    # {} distinguishes tag/exception-only truncation from legacy
-                    # records whose warnings have no field attribution.
-                    if failure is not None:
-                        snap.gaps.pop("output", None)
-                    record["capture_gaps"] = snap.gaps
-            with rec.writer.lock:
+        # Closing a span ends capture even when the run stays open. A saved
+        # handle must not keep the writer, raw redaction values or an exception
+        # traceback alive, or accept changes that the file can no longer reflect.
+        failure = error if error is not None else span._marked_error
+        span.snapshot = span._recording = span._marked_error = None
+        # Do not return from finally: cancellation and application exceptions
+        # must propagate even when the recording has been discarded.
+        if rec.writer.owned_by_current_process():
+            record = None
+            try:
                 if rec.enabled:
-                    rec.writer.append(record)
-        except Exception as problem:
-            rec.fail(problem, error is not None)
-        finally:
-            with rec.writer.lock:
-                rec.pending -= 1
+                    record = _node_record(rec, span, spec, tags, parent, start, stop, failure, snap)
+            except Exception as problem:
+                rec.fail(problem, error is not None)
+            finally:
+                with rec.writer.lock:
+                    rec.pending -= 1
+                    if rec.enabled and record is not None:
+                        try:
+                            rec.writer.append(record)
+                        except Exception as problem:
+                            rec.fail(problem, error is not None)
+
+
+def _node_record(rec, span, spec, tags, parent, start, stop, failure, snap):
+    details = error_details(failure, snap) if failure is not None else None
+    record = {
+        **rec.writer.identity,
+        "type": "node",
+        "name": spec.name,
+        "node_id": spec.node_id,
+        "parent_id": parent,
+        "depends_on": list(spec.depends_on),
+        "start_us": (start - rec.writer.start_ns) // 1000,
+        "latency_ms": (stop - start) // 1000 / 1000,
+        "status": "error" if failure is not None else "ok",
+        "error": details,
+        "input": snap.scrub(span.input, "input"),
+        "output": None if failure is not None else snap.scrub(span.output, "output"),
+        "tags": snap.scrub(tags) if isinstance(tags, dict) else {},
+    }
+    if snap.warnings:
+        record["capture_warnings"] = sorted(snap.warnings)
+        if snap.mode == "full":
+            # {} distinguishes tag/exception-only truncation from legacy
+            # records whose warnings have no field attribution.
+            if failure is not None:
+                snap.gaps.pop("output", None)
+            record["capture_gaps"] = snap.gaps
+    return record

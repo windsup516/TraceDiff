@@ -12,6 +12,7 @@ from pathlib import Path
 from ..engine import TraceError
 from ..server import build_server
 from ..storage.writer import trace_dir
+from .environment import python_prefix, script_arguments
 from .hits import require_monitoring
 from .runner import case_id
 from .sources import SourceIndex, file_stamp
@@ -20,29 +21,21 @@ from .sources import SourceIndex, file_stamp
 def command(args, case, directory):
     cli = Path(sys.argv[0]).resolve()
     prefix = [str(cli)] if cli.suffix == ".pyz" else ["-m", "tracediff"]
-    # A save must not re-enable the project directory or site configuration
-    # when the watcher was started with isolated/safe import semantics.
-    flags = []
-    if sys.flags.isolated:
-        flags.append("-I")
-    else:
-        if sys.flags.ignore_environment:
-            flags.append("-E")
-        if getattr(sys.flags, "safe_path", False):
-            flags.append("-P")
-    if sys.flags.no_site:
-        flags.append("-S")
-    cmd = [sys.executable, *flags, *prefix, "run", "--dir", str(directory), "--case", case]
+    # The CLI can combine -m with flags such as -S and -O. A save must
+    # neither change import visibility nor re-enable assertions in the child.
+    flags = python_prefix(sys.argv[1:2] == ["watch"])[1:]
+    # A generated case ID can start with the script's leading dash.
+    cmd = [sys.executable, *flags, *prefix, "run", f"--dir={directory}", f"--case={case}"]
     if args.root:
-        cmd.extend(["--root", args.root])
+        cmd.append(f"--root={args.root}")
     if args.label:
-        cmd.extend(["--label", args.label])
+        cmd.append(f"--label={args.label}")
     if args.io_limit is not None:
         cmd.extend(["--io-limit", str(args.io_limit)])
     for flag in ("source", "io", "lines", "hits"):
         if getattr(args, flag):
             cmd.append("--" + flag)
-    return [*cmd, args.script, *args.arguments]
+    return [*cmd, *script_arguments(args)]
 
 
 def watch(args):

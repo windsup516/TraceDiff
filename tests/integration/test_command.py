@@ -435,3 +435,50 @@ def test_decimal_step_gaps_keep_exact_siblings_and_do_not_rewrite_stdout(tmp_pat
     assert row["capture_gaps"] == {"output": ["/tax"]}
     assert row["input"] == 1 and row["output"] == {"tax": None, "price": 1.25, "rate": 0.1}
     assert gate(compare(run, run), "input,output,skipped")["skipped"] == ["output"]
+
+
+@pytest.mark.parametrize("size,exit_code", [(65536, 0), (65537, 0), (2**21, 19)])
+def test_tee_boundary_and_large_output_preserve_bytes_and_status(tmp_path, size, exit_code):
+    code = f"import sys; sys.stdout.buffer.write(b'z'*{size}); sys.exit({exit_code})"
+    run, result = invoke(tmp_path, "v", code, "--stdout", "text", expected=exit_code)
+    assert result.stdout == b"z" * size
+    (row,) = run["nodes"]
+    assert row["process"]["exit_code"] == exit_code
+    if exit_code:
+        assert row["status"] == "error" and row["output"] is None
+    elif size > 65536:
+        assert row["capture_warnings"] == ["STDOUT_TOO_LARGE"]
+        assert gate(compare(run, run), "output,skipped")["failed"] == ["skipped"]
+    else:
+        assert row["output"].encode() == result.stdout
+
+
+def test_stdout_tee_retries_short_writes(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from tracediff import command
+
+    class ShortSink(BytesIO):
+        def write(self, chunk):
+            return super().write(chunk[:37])
+
+    sink = ShortSink()
+    monkeypatch.setattr(command, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=sink)))
+    data = b"abc" * 25000
+    args = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'abc' * 25000)"]
+    code, _, saved = command._run(args, None, True)
+    assert code == 0 and saved == data[: command.MAX_STDOUT + 1]
+    assert sink.getvalue() == data
+
+
+@pytest.mark.parametrize("written", [0, None])
+def test_stdout_tee_never_claims_success_if_sink_stalls(monkeypatch, written):
+    from types import SimpleNamespace
+
+    from tracediff import command
+
+    sink = SimpleNamespace(write=lambda chunk: written, flush=lambda: None)
+    monkeypatch.setattr(command, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=sink)))
+    with pytest.raises(OSError):
+        command._run([sys.executable, "-c", "print(1)"], None, True)

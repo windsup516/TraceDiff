@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter_ns
@@ -35,6 +36,16 @@ def _folder(version: str) -> str:
     return "_versions"
 
 
+def write_all(stream, data):
+    """A raw stream (e.g. stdout under python -u) can accept only a prefix."""
+    view = memoryview(data)
+    while view:
+        written = stream.write(view)
+        if written is None or not 0 < written <= len(view):
+            raise OSError("invalid write count")
+        view = view[written:]
+
+
 class RunWriter:
     def __init__(self, version: str, case_id: str, directory=None, *, collector, io, lines=False):
         # Snapshot before the workload can change process state. Never record a
@@ -48,6 +59,7 @@ class RunWriter:
             "platform": sys.platform,
             "machine": re.sub(r"[^A-Za-z0-9_.-]", "_", platform.machine() or "unknown")[:64],
         }
+        self._pid = os.getpid()
         self.run_id = uuid.uuid4().hex
         self.identity = {
             "schema_version": 1,
@@ -64,6 +76,14 @@ class RunWriter:
             datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
         )
         self.start_ns = perf_counter_ns()
+
+    def owned_by_current_process(self):
+        return self._pid == os.getpid()
+
+    def _require_owner(self):
+        # The thread that held an inherited lock may no longer exist.
+        if not self.owned_by_current_process():
+            raise TraceError("FOREIGN_RUN")
 
     def _footer(self, status, duration):
         return {
@@ -92,10 +112,15 @@ class RunWriter:
             raise TraceError("INVALID_DIRECTORY", "Choose a writable trace directory with --dir")
 
     def start(self):
+        self._require_owner()
         self._check_symlink_path(self.path.parent)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._check_symlink_path(self.path.parent)
-        self.stream = open(self.tmp, "xb", opener=lambda path, flags: os.open(path, flags, 0o600))
+        # Each record is written immediately. A buffered stream inherited by a
+        # forked worker could flush the same bytes twice or retain a locked buffer.
+        self.stream = open(
+            self.tmp, "xb", buffering=0, opener=lambda path, flags: os.open(path, flags, 0o600)
+        )
         self.start_ns = perf_counter_ns()
 
     @staticmethod
@@ -111,10 +136,10 @@ class RunWriter:
             raise TraceError("RUN_CLOSED")
         if self.stream.tell() + len(data) > MAX_BYTES:
             raise TraceError("RUN_TOO_LARGE")
-        self.stream.write(data)
-        self.stream.flush()
+        write_all(self.stream, data)
 
     def append(self, record):
+        self._require_owner()
         with self.lock:
             if len(self.skeleton) >= MAX_NODES:
                 raise TraceError("INVALID_NODE_COUNT")
@@ -138,6 +163,7 @@ class RunWriter:
             )
 
     def finish(self, status, *, duration_ms=None):
+        self._require_owner()
         duration = (
             duration_ms
             if duration_ms is not None
@@ -151,6 +177,13 @@ class RunWriter:
             os.replace(self.tmp, self.path)
 
     def abort(self):
+        if not self.owned_by_current_process():
+            # Drop only this process's descriptor. The parent owns the path.
+            stream, self.stream = self.stream, None
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+            return
         with self.lock:
             if self.stream is not None:
                 try:

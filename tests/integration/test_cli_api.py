@@ -177,3 +177,58 @@ def test_trends_rejects_same_version_in_cli_and_http(server, capsys):
         fetch(server, "/api/trends?base=v1&target=v1&case=chat-normal")
     assert exc.value.code == 400
     assert json.load(exc.value)["error"]["code"] == "SAME_VERSION"
+
+
+@pytest.mark.parametrize(
+    "problem,code",
+    [
+        ("duplicate", "CATALOG_ISSUES"),
+        ("cross-version", "CATALOG_ISSUES"),
+        ("incomplete", "CATALOG_ISSUES"),
+    ],
+)
+def test_trends_cannot_drop_a_slow_sample(tmp_path, capsys, node, run, problem, code):
+    # One slow run puts P95 over budget. Dropping it would still leave five
+    # valid observations per version, enough for a false stable verdict.
+    for version in ("a", "b"):
+        for i in range(6):
+            ms = 300 if version == "b" and i == 5 else 100
+            sample = run(
+                node("work", None, latency_ms=ms),
+                version=version,
+                duration_ms=ms,
+                run_id=f"{version}{i}",
+            )
+            (tmp_path / f"{version}{i}.jsonl").write_text(dump_run(sample))
+    args = [
+        "trends",
+        "a",
+        "b",
+        "--case",
+        "chat",
+        "--dir",
+        str(tmp_path),
+        "--fail-on",
+        "regression,watch,insufficient,skipped",
+        "--format",
+        "json",
+    ]
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["gate"]["failed"] == ["watch"]
+    slow = tmp_path / "b5.jsonl"
+    if problem == "incomplete":
+        slow.write_text(slow.read_text().splitlines()[0] + "\n")
+    else:
+        (tmp_path / "copy.jsonl").write_text(
+            slow.read_text() if problem == "duplicate" else dump_run(run(version="a", run_id="b5"))
+        )
+    assert main(args) == 2
+    out = capsys.readouterr()
+    assert not out.out and code in out.err
+    with running_server(directory=tmp_path) as url:
+        with pytest.raises(HTTPError) as exc:
+            fetch(url, "/api/trends?base=a&target=b&case=chat")
+        assert exc.value.code == 422
+        assert json.load(exc.value)["error"]["code"] == code
+        assert fetch(url, "/api/runs")["issues"]
+        assert fetch(url, "/api/runs/a0")["meta"]["run_id"] == "a0"

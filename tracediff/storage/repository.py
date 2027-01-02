@@ -117,6 +117,12 @@ class Catalog:
         return run
 
     def cohort(self, version, case_id, limit):
+        # A cohort is a statistical claim. Never silently omit an invalid,
+        # duplicate or incomplete file and then compute a clean-looking P50/P95.
+        if self.issues:
+            raise TraceError(
+                "CATALOG_ISSUES", "Fix invalid or duplicate traces before running trends"
+            )
         if not 1 <= limit <= 200:
             raise TraceError("INVALID_LIMIT")
         matching = [

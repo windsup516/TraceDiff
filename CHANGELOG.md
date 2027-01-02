@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+- **Trustworthy trend cohorts:** `trends` now rejects a trace directory with
+  invalid, incomplete or duplicate run IDs instead of dropping those files and
+  producing a clean-looking P50/P95 result. The CLI and loopback API return
+  `CATALOG_ISSUES`; repair the recording directory before rerunning the cohort.
+- **Nested exception evidence without a lingering slow path:** Python 3.12+
+  uses the interpreter's `RERAISE` event when available instead of leaving
+  opcode tracing enabled after a handled cleanup exception. The fallback on
+  Python 3.10–3.11 remains unchanged, and monitoring slots are released on
+  errors and after `fork()`.
+- **Recording-wide redaction scope:** values discovered under credential-like
+  keys are masked in later nodes and propagated exception text in the same
+  recording, including SDK, thread and async spans. Incomplete sampled input
+  is no longer allowed to reappear through a later traceback; uncertain error
+  text is omitted conservatively.
+- **Unicode field-name handling:** explicit redaction keys retain non-Latin
+  characters instead of collapsing unrelated business fields to the same
+  normalized key.
+- **Argument lifetimes:** automatic profiling avoids stale references to
+  reassigned or deleted parameters and shared closure cells. A risky input
+  snapshot is marked `INPUT_CAPTURE_SKIPPED`; independently captured numbers
+  and timings remain usable. CPython 3.13+ can read arguments normally.
+- **CPython 3.10 fallback:** when the source index finds a nested write to a
+  suspended function's argument cell, run once without tracing. Report process
+  time, exit status and `LIFETIME_UNCERTAIN`, not fictional function results.
+  Use `--fail-on output,uncovered,skipped` to require those checks.
+- **Launch fidelity:** preserve interpreter options such as `-OSm`, literal
+  script arguments (including `--`) and dash-prefixed filenames in `run` and
+  `watch`. Use full TraceDiff option names before the script. The native
+  fallback honors an extra project root when Python allows it.
+- **Bounded transfer filtering:** mask short matches as whole fields, protect
+  text forwarded from unsampled calls and avoid hiding unrelated labels just
+  because a numeric result has more than 128 elements.
+- **Trustworthy concurrent capture:** SDK recordings reject inherited writers
+  after `fork()` instead of appending child rows to the parent's JSONL. Copied
+  thread/task contexts that outlive a run are discarded without inspecting
+  their values. Raw trace and stdout writes handle short writes and abort
+  cleanly on a stalled stream.
+- **Profiler fidelity:** forked workers no longer publish duplicate reports or
+  retain the parent's profiler/monitoring slot. Async cleanup, cancellation,
+  generator throws and handled exceptions preserve the business exception
+  instead of leaving stale error or `SUSPENDED` evidence.
+- **Capture safety:** custom/lazy container subclasses are not iterated by the
+  serializer; supported standard mappings remain comparable and sensitive
+  string subclasses are redacted without calling application overrides.
+
 ## 0.4.0
 
 - Run a local executable with `exec -- PROGRAM [ARG ...]`. Preserve normal streams by default; record elapsed time and exit status. Opt into bounded text/JSON stdout comparison or application-reported steps. Include Node.js and Go checkout examples. Process timings identify the launcher, not the child runtime.
