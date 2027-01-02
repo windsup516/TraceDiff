@@ -24,7 +24,7 @@ def is_exception_kind(exc, *bases):
     return any(is_subclass_type(type(exc), base) for base in bases)
 
 
-def _message(exc, name):
+def _message(exc, name, snapshot):
     # A subclass may deliberately hide its raw arguments. Even built-ins such
     # as OSError can have arbitrary objects in extra fields (e.g. filename).
     # Format only plain scalar args, not the instance's custom fields.
@@ -38,9 +38,14 @@ def _message(exc, name):
         if arg is not None and kind is not str and kind is not bool and kind is not float:
             if kind is not int or arg.bit_length() > 1024:
                 return "[omitted]"
-    if type(exc) is KeyError:
-        return KeyError.__str__(exc)
-    return BaseException.__str__(exc)
+    # KeyError and multiple args use repr escaping. Mask the plain
+    # strings before formatting or a newline/backslash can defeat matching.
+    clean = tuple(snapshot.text(item) if type(item) is str else item for item in args)
+    if not clean:
+        return ""
+    if len(clean) > 1:
+        return str(clean)
+    return repr(clean[0]) if type(exc) is KeyError else str(clean[0])
 
 
 def error_details(exc, snapshot, *, location=None, stack_limit=None, tb=None):
@@ -50,11 +55,11 @@ def error_details(exc, snapshot, *, location=None, stack_limit=None, tb=None):
     if (
         snapshot is not None
         and snapshot.mode == "full"
-        and not snapshot.redaction_overflow
-        and not snapshot.omit_error_text
+        and not snapshot.redactions.overflow
+        and not snapshot.redactions.omit_error_text
     ):
         limit = stack_limit or snapshot.max_chars
-        message = snapshot.text(_message(exc, name))
+        message = _message(exc, name, snapshot)
         frames = deque(maxlen=256)
         # CPython 3.10/3.11 can supply the traceback before attaching it
         # to the exception itself. Never keep references to a handled error.

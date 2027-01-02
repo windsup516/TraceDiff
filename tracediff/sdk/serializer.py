@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections import Counter, OrderedDict, defaultdict
+from contextlib import nullcontext
 from itertools import islice
 
 from ..errors import is_subclass_type
@@ -41,11 +42,52 @@ MAX_SECRETS = 128
 
 
 def key_name(key: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", key.casefold())
+    folded = key.casefold()
+    ascii_name = re.sub(r"[^a-z0-9]", "", folded)
+    if key.isascii() or ascii_name in _DEFAULTS:
+        return ascii_name or folded
+    # Preserve non-Latin business keys instead of folding them all to "".
+    return re.sub(r"[\W_]", "", folded) or folded
+
+
+class Redactions:
+    """Bounded, per-recording filter. Never share capture gaps between fields."""
+
+    def __init__(self, lock=None):
+        self._lock = lock if lock is not None else nullcontext()
+        self.known = ()
+        self.overflow = False
+        self.omit_error_text = False
+        self._chars = 0
+
+    def clear(self):
+        # Terminal for this run. Do not reacquire a writer lock after fork.
+        self.overflow = True
+        self.known = ()
+
+    def remember(self, item, limit):
+        if not is_subclass_type(type(item), str) or str.__len__(item) < 4:
+            # A very short value could also mask unrelated text (or the mask).
+            self.omit_error_text = True
+            return
+        if str.__len__(item) > limit:
+            self.overflow = True
+            return
+        value = str.__str__(item)
+        with self._lock:
+            if self.overflow or value in self.known:
+                return
+            if len(self.known) >= MAX_SECRETS or self._chars + len(value) > 524288:
+                self.overflow = True
+                return
+            # Publish an immutable snapshot to concurrent readers. Replace
+            # longer matches first, including when one is a prefix of another.
+            self._chars += len(value)
+            self.known = tuple(sorted((*self.known, value), key=len, reverse=True))
 
 
 class Snapshot:
-    def __init__(self, mode, redact_keys, max_chars, *, portable=False):
+    def __init__(self, mode, redact_keys, max_chars, *, portable=False, redactions=None):
         self.mode = mode
         self.portable = portable
         self.keys = _DEFAULTS | {key_name(k) for k in redact_keys}
@@ -54,35 +96,16 @@ class Snapshot:
         # Per-field and per-snapshot: replacing a value replaces its gaps too.
         self.gaps = {}
         self._gap_sizes = {}
-        self.known = set()
-        self.redaction_overflow = False
-        self.omit_error_text = False
+        self.redactions = redactions if redactions is not None else Redactions()
         if mode == "metadata":
             self.warnings.add("METADATA_ONLY")
 
-    def _remember(self, item):
-        # Do not evict a known value. If we cannot remember all distinct
-        # values, subsequent text is uncertain and must not become evidence.
-        if not is_subclass_type(type(item), str) or str.__len__(item) < 4:
-            # Very short values would also mask unrelated text (including
-            # the mask itself). Omit diagnostics rather than printing an echo.
-            self.omit_error_text = True
-            return
-        if str.__len__(item) > self.max_chars:
-            self.redaction_overflow = True
-            return
-        value = str.__str__(item)
-        if len(self.known) >= MAX_SECRETS and value not in self.known:
-            self.redaction_overflow = True
-        else:
-            self.known.add(value)
-
     def text(self, value: str) -> str:
-        if self.redaction_overflow:
+        if self.redactions.overflow:
             return MASK
         value = _BEARER.sub(lambda m: m[1] + " " + MASK, value)
         value = _ASSIGN.sub(lambda m: m[1] + MASK, value)
-        for secret in sorted(self.known, key=len, reverse=True):
+        for secret in self.redactions.known:
             if secret in value:
                 value = value.replace(secret, MASK)
         return value.encode("utf-8", "replace").decode("utf-8")
@@ -107,7 +130,7 @@ class Snapshot:
     def scrub(self, value, field=None, path=()):
         if isinstance(value, str):
             cleaned = self.text(value)
-            if field and (cleaned != value or self.redaction_overflow):
+            if field and (cleaned != value or self.redactions.overflow):
                 self._missing(field, path, "REDACTED")
             return cleaned
         if isinstance(value, list):
@@ -133,6 +156,7 @@ class Snapshot:
             nonlocal budget
             budget -= 1
             if budget < 0 or depth > 24:
+                self.redactions.omit_error_text = True
                 missing()
                 return "[TRUNCATED]"
             # isinstance can consult a proxy's __class__; even equality on
@@ -182,7 +206,7 @@ class Snapshot:
                                     and str.__len__(key) <= self.max_chars
                                 ):
                                     if key_name(str.__str__(key)) in self.keys:
-                                        self._remember(item)
+                                        self.redactions.remember(item, self.max_chars)
                                 self.warnings.add("NON_STRING_KEY")
                                 continue
                             budget -= len(key)
@@ -197,7 +221,7 @@ class Snapshot:
                                 self.warnings.add("UNSUPPORTED_TYPE")
                                 continue
                             if key_name(key) in self.keys:
-                                self._remember(item)
+                                self.redactions.remember(item, self.max_chars)
                                 if field:
                                     path.append(key)
                                     missing("REDACTED")
@@ -217,7 +241,8 @@ class Snapshot:
                             result.append(walk(item, depth + 1))
                             path.pop()
                     if len(result) < len(value):
-                        # Unknown keys or tail: the container itself is incomplete.
+                        # An unobserved tail might contain a credential key.
+                        self.redactions.omit_error_text = True
                         missing()
                     return result
                 finally:
@@ -235,6 +260,7 @@ class Snapshot:
                 return "[TRUNCATED]"
             return result
         except Exception:
+            self.redactions.omit_error_text = True
             path.clear()
             missing("UNSUPPORTED_TYPE")
             return "[UNSUPPORTED]"
@@ -257,6 +283,6 @@ def capture_fields(fields, with_io, failed):
 
     inp = capture("input")
     out = None if failed else capture("output")
-    if snap.known or snap.redaction_overflow:
+    if snap.redactions.known or snap.redactions.overflow:
         inp = snap.scrub(inp, "input")
     return inp, out, snap.gaps, sorted(snap.warnings)

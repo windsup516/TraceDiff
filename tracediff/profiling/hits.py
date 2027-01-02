@@ -2,7 +2,7 @@
 
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from ..engine import TraceError
 
@@ -113,3 +113,10 @@ class ExecutionMonitor(ExitStack):
         self.callback(monitor.register_callback, slot, monitor.events.LINE, None)
         self.callback(clear_lines)
         return observe
+
+
+@contextmanager
+def line_hits():
+    """Backward-compatible one-shot wrapper for internal integrations."""
+    with ExecutionMonitor() as monitor:
+        yield monitor.line_hits()

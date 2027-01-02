@@ -11,7 +11,7 @@ from time import perf_counter_ns
 from ..engine.validation import TraceError
 from ..errors import error_details, is_exception_kind
 from ..storage.writer import RunWriter
-from .serializer import Snapshot
+from .serializer import Redactions, Snapshot
 
 _current = ContextVar("tracediff_run", default=None)
 _parent = ContextVar("tracediff_parent", default=None)
@@ -35,6 +35,7 @@ class Recording:
         self.strict = strict
         self.snapshot_options = (capture, tuple(redact_keys), max_chars)
         self._enabled = enabled and writer is not None
+        self._redactions = Redactions(writer.lock if self._enabled else None)
         self.published = False
         self.pending = 0
         self.failed = False
@@ -46,6 +47,7 @@ class Recording:
         if self._enabled and not self.writer.owned_by_current_process():
             self._enabled = False
             self.pending = 0
+            self._redactions.clear()
             self.writer.abort()
         return self._enabled
 
@@ -69,6 +71,7 @@ class Recording:
             if not self._enabled:
                 return
             self._enabled = False
+            self._redactions.clear()
             try:
                 if self.pending:
                     raise TraceError("UNFINISHED_NODES")
@@ -79,6 +82,7 @@ class Recording:
 
     def fail(self, exc, business_error=False):
         self._enabled = False
+        self._redactions.clear()
         with suppress(Exception):
             self.writer.abort()
         if self.strict and not business_error:
@@ -184,7 +188,7 @@ def node_context(spec, inputs=None):
     if not rec.begin_node(spec.version):
         yield Span()
         return
-    snap = Snapshot(*rec.snapshot_options)
+    snap = Snapshot(*rec.snapshot_options, redactions=rec._redactions)
     span = Span(snap, recording=rec)
     span.set_input(inputs)
     tags = snap.take(spec.tags)

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Nested exception evidence without a lingering slow path:** Python 3.12+
+  uses the interpreter's `RERAISE` event when available instead of leaving
+  opcode tracing enabled after a handled cleanup exception. The fallback on
+  Python 3.10–3.11 remains unchanged, and monitoring slots are released on
+  errors and after `fork()`.
+- **Recording-wide redaction scope:** values discovered under credential-like
+  keys are masked in later nodes and propagated exception text in the same
+  recording, including SDK, thread and async spans. Incomplete sampled input
+  is no longer allowed to reappear through a later traceback; uncertain error
+  text is omitted conservatively.
+- **Unicode field-name handling:** explicit redaction keys retain non-Latin
+  characters instead of collapsing unrelated business fields to the same
+  normalized key.
+
 - **Trustworthy concurrent capture:** SDK recordings reject inherited writers
   after `fork()` instead of appending child rows to the parent's JSONL. Copied
   thread/task contexts that outlive a run are discarded without inspecting

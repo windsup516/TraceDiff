@@ -16,7 +16,7 @@ from ..engine.measurement import DEFAULT_IO_LIMIT
 from ..engine.source_diff import uncovered
 from ..errors import error_details, exception_traceback, is_exception_kind
 from ..sdk.arguments import business_args
-from ..sdk.serializer import MAX_SECRETS, Snapshot
+from ..sdk.serializer import Snapshot
 from ..storage import load_run
 from ..storage.repository import Catalog
 from ..storage.writer import RunWriter, trace_dir
@@ -161,6 +161,7 @@ class Profiler:
         # A sampled argument can be repeated in the same error at several
         # stack levels. Keep a bounded filter just for this run's diagnostics.
         self.error_filter = Snapshot("full", (), 4096) if with_io else None
+        self.sample_limited = False
         self.lines = lines
         self.stats = {}
         self.stack = []
@@ -322,26 +323,17 @@ class Profiler:
                 + bool(code.co_flags & 8)
             )
             names = code.co_varnames[:n]
-            snap = Snapshot("full", (), 4096)
+            snap = Snapshot("full", (), 4096, redactions=self.error_filter.redactions)
             values = frame.f_locals
             args = {k: values[k] for k in names if k in values}
             inputs = snap.take(business_args(args, code), "input")
-            if self.error_filter is not None and (
-                snap.known or snap.redaction_overflow or snap.omit_error_text
-            ):
-                self.error_filter.known.update(snap.known)
-                if (
-                    snap.redaction_overflow
-                    or snap.omit_error_text
-                    or len(self.error_filter.known) > MAX_SECRETS
-                ):
-                    # Omit further error text rather than evicting a known value.
-                    self.error_filter = None
             step.notices.update(snap.warnings)
             pair = [inputs, None, snap.gaps]
             step.pairs.append(pair)
             if code.co_flags & (inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR):
                 step.notices.add("GENERATOR_OUTPUT_OMITTED")
+        elif self.with_io and step.symbol["scope"] == "function":
+            self.sample_limited = True
         self.stack.append(
             {
                 "frame": frame,
@@ -402,7 +394,7 @@ class Profiler:
         if snap:
             if "GENERATOR_OUTPUT_OMITTED" not in step.notices:
                 state["pair"][1] = snap.take(arg, "output")
-                if snap.known or snap.redaction_overflow:
+                if snap.redactions.known or snap.redactions.overflow:
                     state["pair"][0] = snap.scrub(state["pair"][0], "input")
             step.notices.update(snap.warnings)
 
@@ -411,6 +403,16 @@ class Profiler:
         # finalization inside an except block and can change program output.
         if exc is None:
             return None
+
+        if self.sample_limited:
+            # An unsampled call's arguments are unknown. Do not read them or
+            # reintroduce them through a descendant or propagating traceback.
+            if any(state["ordinal"] > self.io_limit for state in self.stack):
+                return error_details(exc, None)
+            for frame, _ in traceback.walk_tb(tb if tb is not None else exception_traceback(exc)):
+                step = self.stats.get(self._key(frame.f_code))
+                if step is not None and step.calls > self.io_limit:
+                    return error_details(exc, None)
 
         def location(code):
             symbol = self.index.symbols.get(self._key(code))

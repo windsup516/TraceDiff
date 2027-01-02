@@ -78,6 +78,14 @@ copied `contextvars`, cancellation during an open span, short writes, lazy
 container inputs and asynchronous exception cleanup. It compares profiled
 stdout and exit status with native execution before accepting a trace.
 
+The trust-boundary regression suite additionally checks that a value captured
+under a credential-like field cannot reappear in a later sibling node,
+propagating exception, sampled tail or escaped `KeyError` representation. It
+also checks non-Latin explicit redaction keys and shared redaction state across
+joined threads. These checks validate absence of synthetic markers in the
+published JSONL; they do not detect secrets that were never associated with a
+redaction key.
+
 Install development tooling as in [CONTRIBUTING.md](../CONTRIBUTING.md). Python tests run on 3.10 through 3.14; CI uses Ubuntu and a minimum 85% Python statement coverage. The local release checks use macOS arm64. The tests cover status precedence, strict threshold edges, graph cycles and renames, JSON/text operations, capture boundaries, asynchronous isolation, script failures, same-second saves, recursive timings, repeated calls, multiple files, OTLP, API, suites, and portable builds.
 
 ```bash

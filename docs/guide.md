@@ -183,6 +183,22 @@ A first positional `self` or `cls` is omitted only when the profiler or decorato
 
 **Partial evidence.** Truncation, unsupported values, cycles and masking can produce `capture_gaps`. A path like `/receipt/note` is relative to one field; `""` is the whole field. Neither a truncated prefix nor a redaction marker is treated as a real difference. A complete sibling such as `/receipt/fee` can still fail the output check. Input and output are scored separately. An older lossy record without path metadata is handled conservatively. To compare the whole result, record a bounded business projection on both sides with the same settings.
 
+**Redaction lifetime.** SDK redaction knowledge is scoped to one recording and
+is shared by its child spans, copied contexts and joined worker tasks. If a
+credential-like value is first seen under `token`, `authorization`, or a custom
+`redact_keys` name, the same value is masked if it later appears in another
+node's output or exception text. This is a conservative privacy aid, not a
+secret scanner: arbitrary free text, filenames, source snippets and already
+imported trace files are not retroactively scrubbed. Use `capture="metadata"`
+for requests whose payloads should not be captured at all.
+
+**Exception cleanup and performance.** On Python 3.12+, the profiler observes
+the interpreter's `RERAISE` event only after a nested cleanup exception is
+seen; it does not keep opcode tracing enabled for the rest of the process.
+Python 3.10–3.11 use the compatibility opcode path. A free monitoring slot is
+required for `--hits`; a busy slot falls back to the normal error path without
+changing the target program.
+
 采集按执行完成顺序写入，分析按 ID 和依赖关系对齐。串联步骤必须主动传入 `parent_id`；同一个函数执行多次应设置稳定的业务节点名。自动捕获仅支持 JSON 值及可转换的元组，建议将对象主动映射为小型、脱敏的字典；不要把 ORM 对象、会话或文件句柄直接交给采集器。
 
 <a id="asgi"></a>
