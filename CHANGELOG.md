@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Trustworthy trend cohorts:** `trends` now rejects a trace directory with
+  invalid, incomplete or duplicate run IDs instead of dropping those files and
+  producing a clean-looking P50/P95 result. The CLI and loopback API return
+  `CATALOG_ISSUES`; repair the recording directory before rerunning the cohort.
 - **Nested exception evidence without a lingering slow path:** Python 3.12+
   uses the interpreter's `RERAISE` event when available instead of leaving
   opcode tracing enabled after a handled cleanup exception. The fallback on

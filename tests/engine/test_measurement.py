@@ -210,6 +210,40 @@ def test_no_relative_trend_judgment_for_an_undersized_cohort(run, node):
     assert gate(d, "regression,skipped,insufficient")["failed"] == ["insufficient", "skipped"]
 
 
+@pytest.mark.parametrize("other_signal", ["stable", "regression", "watch"])
+def test_partial_timing_evidence_on_a_rare_paired_step(run, node, other_signal):
+    def samples(version):
+        items = []
+        for i in range(5):
+            slow = version == "b" and (
+                other_signal == "regression" or (other_signal == "watch" and i == 4)
+            )
+            steps = [node("common", None, latency_ms=150 if slow else 100)]
+            if i == 0 or version == "b":
+                steps.append(node("rare", None))
+            items.append(run(*steps, run_id=f"{version}{i}", version=version))
+        return items
+
+    d = trends(samples("a"), samples("b"))
+    assert [n["signal"] for n in d["nodes"]] == [other_signal, "insufficient"]
+    assert d["overall"]["signal"] == "stable"
+    policy = gate(d, "regression,watch,insufficient,skipped")
+    expected = [] if other_signal == "stable" else [other_signal]
+    assert policy["failed"] == sorted([*expected, "insufficient"])
+    assert policy["skipped"] == []
+    assert gate(d, "insufficient")["failed"] == ["insufficient"]
+    assert gate(d, "skipped")["failed"] == []
+
+
+def test_one_sided_steps_are_not_undersampled_pairs(run, node):
+    def group(version):
+        return [run(node(version, None), version=version, run_id=f"{version}{i}") for i in range(5)]
+
+    result = trends(group("a"), group("b"))
+    assert [n["signal"] for n in result["nodes"]] == ["removed", "added"]
+    assert not gate(result, "regression,watch")["failed"]
+
+
 @pytest.mark.parametrize("warning", ["GENERATOR_OUTPUT_OMITTED", "SUSPENDED"])
 def test_unobserved_return_is_not_json_null_but_arguments_remain_useful(run, node, warning):
     from tracediff.impact import impact
